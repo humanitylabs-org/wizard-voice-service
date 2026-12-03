@@ -142,23 +142,26 @@ def test_defaults_unchanged_whole_note_no_hedge_no_buffer(note, monkeypatch, tmp
     assert row["chunks"][0]["hedge_fired"] is False and row["chunks"][0]["attempts"] == 1
 
 
-def test_module_defaults_without_env(monkeypatch):
-    import importlib
-    for name in ("WIZARD_STT_HEDGE_DELAY_SECONDS", "WIZARD_STT_PROVIDER_CHUNK_SECONDS"):
-        monkeypatch.delenv(name, raising=False)
-    fresh = importlib.reload(providers)
-    try:
-        assert fresh.HEDGE_DELAY_SECONDS == 0.0 and fresh.SLICE_LENGTH_SET is False
-        assert fresh.PROVIDER_CHUNK_SECONDS == 720
-        monkeypatch.setenv("WIZARD_STT_HEDGE_DELAY_SECONDS", "6")
-        monkeypatch.setenv("WIZARD_STT_PROVIDER_CHUNK_SECONDS", "30")
-        fresh = importlib.reload(providers)
-        assert fresh.HEDGE_DELAY_SECONDS == 6.0 and fresh.SLICE_LENGTH_SET is True
-        assert fresh.PROVIDER_CHUNK_SECONDS == 30
-    finally:
-        monkeypatch.delenv("WIZARD_STT_HEDGE_DELAY_SECONDS", raising=False)
-        monkeypatch.delenv("WIZARD_STT_PROVIDER_CHUNK_SECONDS", raising=False)
-        importlib.reload(providers)
+def _module_values(env):
+    """Read the knobs in a fresh interpreter: reloading providers here would
+    swap its classes under the other test modules."""
+    import os
+    import subprocess
+    import sys
+    clean = {k: v for k, v in os.environ.items()
+             if k not in ("WIZARD_STT_HEDGE_DELAY_SECONDS", "WIZARD_STT_PROVIDER_CHUNK_SECONDS")}
+    out = subprocess.run(
+        [sys.executable, "-c", "import json, providers as p; print(json.dumps("
+         "[p.HEDGE_DELAY_SECONDS, p.SLICE_LENGTH_SET, p.PROVIDER_CHUNK_SECONDS]))"],
+        env=dict(clean, **env), capture_output=True, text=True, check=True,
+        cwd=str(Path(__file__).resolve().parent.parent))
+    return json.loads(out.stdout)
+
+
+def test_module_defaults_without_env():
+    assert _module_values({}) == [0.0, False, 720]
+    assert _module_values({"WIZARD_STT_HEDGE_DELAY_SECONDS": "6",
+                           "WIZARD_STT_PROVIDER_CHUNK_SECONDS": "30"}) == [6.0, True, 30]
 
 
 @pytest.mark.parametrize("mode,kept", [(None, True), ("verbatim", True), ("meeting", False)])
