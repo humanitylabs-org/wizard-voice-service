@@ -183,6 +183,8 @@ def transcribe_file(
         "provider": str(payload.get("provider") or "configured"),
         "model": str(payload.get("model") or ""),
         "latency_ms": payload.get("latency_ms"),
+        "partial": bool(payload.get("partial")),
+        "dropped_seconds": payload.get("dropped_seconds") or 0,
     }
 
 
@@ -221,6 +223,14 @@ def main() -> int:
             print(json.dumps(receipt, ensure_ascii=False, separators=(",", ":")))
         elif not args.output:
             print(receipt["text"])
+        if receipt.get("partial"):
+            # Never let a transcript that left audio out pass as complete.
+            print(
+                f"warning: transcript is incomplete: {receipt.get('dropped_seconds') or 0} s of audio were left out; "
+                "the recording is kept, run again to retry",
+                file=__import__("sys").stderr,
+            )
+            return 3
         return 0
     except ClientError as exc:
         print(str(exc), file=__import__("sys").stderr)

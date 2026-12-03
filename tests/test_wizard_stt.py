@@ -251,6 +251,9 @@ class ServerTests(unittest.TestCase):
                 "provider": "tinfoil-attested",
                 "model": "voxtral-small-24b",
                 "latency_ms": 123.4,
+                # wizard-voice-service#16: every answer says whether audio was left out.
+                "partial": False,
+                "dropped_seconds": 0.0,
             },
         )
         route.assert_called_once()

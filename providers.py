@@ -19,7 +19,7 @@ from dotenv import dotenv_values
 from config import ProviderConfig, ProviderConfigurationError, is_local_transcriber, load_provider_config
 from postprocess import apply_transcription_postprocess
 from stt_refusal import _APOLOGY_ONLY, _PATTERN, _SORRY, REFUSAL_CODE, is_assistant_refusal
-from speech_gate import SpeechGateError, detect_no_speech
+from speech_gate import SpeechGateError, SpeechReading, detect_no_speech
 
 
 def is_refusal_opener(text: str) -> bool:
@@ -84,6 +84,9 @@ class TranscriptionResult:
     provider: str
     model: str
     latency_ms: float
+    # True when audio with sound in it was left out of the text (never silently).
+    partial: bool = False
+    dropped_seconds: float = 0.0
 
 
 def _clean(value: object) -> str:
@@ -546,6 +549,79 @@ def _transcribe_chunk(audio: Path, config: ProviderConfig, api_key: str, prompt:
     return text
 
 
+def _reading(value: object) -> SpeechReading:
+    """The gate's reading; a plain verdict counts as quiet, non-silent audio."""
+    return value if isinstance(value, SpeechReading) else SpeechReading(bool(value))
+
+
+def _gate(chunk: Path) -> SpeechReading:
+    try:
+        return _reading(detect_no_speech(chunk))
+    except SpeechGateError as exc:
+        raise ProviderError(str(exc)) from exc
+
+
+def _uncovered_seconds(chunks: Sequence[Path], dropped: Sequence[int]) -> float:
+    """Seconds of the dropped slices that no transcribed slice covers."""
+    if not dropped:
+        return 0.0
+    spans = getattr(chunks, "spans", None)
+    if not spans or len(spans) != len(chunks):
+        total = 0.0
+        for i in dropped:
+            try:
+                total += _audio_duration(chunks[i])
+            except ProviderError:
+                pass  # Unmeasurable: still reported as partial, just without seconds.
+        return round(total, 1)
+
+    def merged(intervals):
+        out: list[list[float]] = []
+        for a, b in sorted(intervals):
+            if out and a <= out[-1][1]:
+                out[-1][1] = max(out[-1][1], b)
+            else:
+                out.append([a, b])
+        return out
+
+    kept = merged(spans[i] for i in range(len(spans)) if i not in set(dropped))
+    total = 0.0
+    for a, b in merged(spans[i] for i in dropped):
+        total += b - a
+        for ka, kb in kept:
+            total -= max(0.0, min(b, kb) - max(a, ka))
+    return round(max(0.0, total), 1)
+
+
+def _slice_text(
+    reading: SpeechReading, chunk: Path, config: ProviderConfig, *,
+    dropped: list[float], transcribe_part: Callable[..., str | None], last: bool = False,
+) -> str | None:
+    """One slice of a sliced note in which the detector heard speech somewhere
+    (wizard-voice-service#16).
+
+    The speech detector alone never drops a slice with real sound in it: a
+    loud slice it reads as silent still goes to the provider, and only an empty
+    provider reading counts as silence. Digital silence is skipped. A quiet
+    slice the detector reads as silent (also in fresh short windows) is left
+    out and its seconds are reported, so the result is marked partial.
+    """
+    if reading.no_speech and (reading.digital_silence or not reading.loud):
+        if not reading.digital_silence:
+            dropped.append(1.0)
+        return None
+    try:
+        return transcribe_part()
+    except ProviderError as exc:
+        empty = str(exc) == f"{config.name} returned no transcript"
+        # The final slice past a segment boundary is often well under a second
+        # of room noise. An explicitly empty reading of that tail is silence,
+        # not a failure of the whole note.
+        if empty and (reading.no_speech or (last and _audio_duration(chunk) < SHORT_TAIL_SECONDS)):
+            return None
+        raise
+
+
 def _split_segment(audio: Path) -> list[Path]:
     return _segment_audio(audio, target_seconds=min(30, _audio_duration(audio) / 2))
 
@@ -558,7 +634,7 @@ def _is_timeout(exc: BaseException) -> bool:
 
 def _transcribe_segment(
     audio: Path, config: ProviderConfig, api_key: str, prompt: str = "", *, depth: int = 0,
-    deadline: float | None = None,
+    deadline: float | None = None, dropped: list[float] | None = None,
 ) -> str | None:
     """Bounded whole/segment attempt, then at most two contextual split levels."""
     if deadline is None:
@@ -582,14 +658,18 @@ def _transcribe_segment(
                                      api_key, retry_prompt)
     texts = []
     parts = _split_segment(audio)
-    for part in parts:
-        try:
-            if detect_no_speech(part):
-                texts.append(None)
-                continue
-        except SpeechGateError as exc:
-            raise ProviderError(str(exc)) from exc
-        texts.append(_transcribe_segment(part, config, api_key, prompt, depth=depth + 1, deadline=deadline))
+    left_out: list[int] = []
+    for index, part in enumerate(parts):
+        marks: list[float] = []
+        texts.append(_slice_text(
+            _gate(part), part, config, dropped=marks,
+            transcribe_part=lambda part=part: _transcribe_segment(
+                part, config, api_key, prompt, depth=depth + 1, deadline=deadline, dropped=dropped),
+        ))
+        if marks:
+            left_out.append(index)
+    if dropped is not None and left_out:
+        dropped.append(_uncovered_seconds(parts, left_out))
     return _reconcile_segments(texts, parts, config, api_key, prompt, deadline)
 
 
@@ -609,24 +689,43 @@ def transcribe(source: Path, config: ProviderConfig, *, api_key: str, prompt: st
     with tempfile.TemporaryDirectory(prefix="wizard-stt-") as directory:
         chunks = normalize_audio_chunks(source, Path(directory))
 
-        def _chunk_text(index: int, chunk: Path) -> str | None:
+        dropped: list[float] = []  # seconds left out inside re-split slices
+        left_out: list[int] = []  # top-level slices left out
+
+        def _read(index: int, chunk: Path) -> SpeechReading:
             try:
-                try:
-                    no_speech = detect_no_speech(chunk)
-                except SpeechGateError as exc:
-                    raise ProviderError(str(exc)) from exc
-                if no_speech:
-                    return None
-                try:
-                    return _transcribe_segment(chunk, config, api_key, prompt, deadline=deadline)
-                except ProviderError as exc:
-                    # The final slice past a segment boundary is often well
-                    # under a second of room noise. An explicitly empty reading
-                    # of that tail is silence, not a failure of the whole note.
-                    if (index == len(chunks) > 1 and str(exc) == f"{config.name} returned no transcript"
-                            and _audio_duration(chunk) < SHORT_TAIL_SECONDS):
-                        return None
-                    raise
+                return _gate(chunk)
+            except ProviderError as exc:
+                if len(chunks) > 1:
+                    raise ProviderError(f"{config.name} chunk {index}/{len(chunks)} failed: {exc}") from exc
+                raise
+
+        workers = max(1, min(CHUNK_CONCURRENCY, len(chunks)))
+        if workers == 1:
+            readings = [_read(index, chunk) for index, chunk in enumerate(chunks, start=1)]
+        else:
+            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="wizard-stt-gate") as pool:
+                readings = list(pool.map(_read, range(1, len(chunks) + 1), chunks))
+        if all(reading.no_speech for reading in readings):
+            # Nothing in the note reads as speech, in any view: no provider call,
+            # so loud noise can never come back as invented words.
+            raise NoSpeechError("No speech detected")
+
+        def _chunk_text(index: int, chunk: Path) -> str | None:
+            reading = readings[index - 1]
+            try:
+                if len(chunks) == 1:
+                    return _transcribe_segment(chunk, config, api_key, prompt, deadline=deadline, dropped=dropped)
+                marks: list[float] = []
+                text = _slice_text(
+                    reading, chunk, config, dropped=marks,
+                    transcribe_part=lambda: _transcribe_segment(
+                        chunk, config, api_key, prompt, deadline=deadline, dropped=dropped),
+                    last=index == len(chunks),
+                )
+                if marks:
+                    left_out.append(index - 1)
+                return text
             except ProviderError as exc:
                 if len(chunks) > 1:
                     raise ProviderError(
@@ -638,7 +737,6 @@ def transcribe(source: Path, config: ProviderConfig, *, api_key: str, prompt: st
         # seven-minute note take ~4 minutes and outlive every caller timeout.
         # Same provider/model, bounded parallelism, results kept in order, and
         # the first failing segment (by position) is reported.
-        workers = max(1, min(CHUNK_CONCURRENCY, len(chunks)))
         if workers == 1:
             ordered = [_chunk_text(index, chunk) for index, chunk in enumerate(chunks, start=1)]
         else:
@@ -655,6 +753,7 @@ def transcribe(source: Path, config: ProviderConfig, *, api_key: str, prompt: st
                     raise
         transcripts = [text for text in ordered if text is not None]
         joined = _reconcile_segments(ordered, chunks, config, api_key, prompt, deadline)
+        dropped_seconds = round(_uncovered_seconds(chunks, sorted(left_out)) + sum(dropped), 1)
 
     if not transcripts:
         raise NoSpeechError("No speech detected")
@@ -670,6 +769,8 @@ def transcribe(source: Path, config: ProviderConfig, *, api_key: str, prompt: st
         provider="tinfoil-attested" if config.attested else config.name,
         model=config.model,
         latency_ms=round((time.perf_counter() - started) * 1000, 1),
+        partial=bool(left_out or dropped),
+        dropped_seconds=dropped_seconds,
     )
 
 

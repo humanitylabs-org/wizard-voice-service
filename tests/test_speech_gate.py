@@ -82,6 +82,8 @@ def test_silent_part_of_long_audio_does_not_discard_speech(monkeypatch,tmp_path)
     result=providers.transcribe(tmp_path/'source',config,api_key='test')
     assert result.text=='Actual spoken sentence.'
     assert result.model=='voxtral-small-24b' and call.call_count==1
+    # #16: a slice left out on the detector's word is never hidden.
+    assert result.partial is True
 
 def test_gate_failure_does_not_call_provider_or_report_no_speech(monkeypatch,tmp_path):
     config=configure(monkeypatch)
