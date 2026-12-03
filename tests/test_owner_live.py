@@ -38,7 +38,7 @@ def note(monkeypatch, tmp_path):
     real = providers.normalize_audio_chunks
 
     def normalize(source, directory, **kw):
-        chunks = real(source, directory)
+        chunks = real(source, directory, chunk_seconds=providers.PROVIDER_CHUNK_SECONDS)
         if hasattr(chunks, "spans"):
             state["spans"].update({p.name: s for p, s in zip(chunks, chunks.spans)})
         else:

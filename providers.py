@@ -237,7 +237,7 @@ def normalize_audio_chunks(
     source: Path,
     directory: Path,
     *,
-    chunk_seconds: int | None = None,
+    chunk_seconds: int = PROVIDER_CHUNK_SECONDS,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> list[Path]:
     """Normalize once; preserve whole-note context before considering any cuts.
@@ -245,8 +245,6 @@ def normalize_audio_chunks(
     The legacy chunk-size override now bounds *fallback* segments, not the
     whole-note attempt. All fallback seams overlap and must reconcile exactly.
     """
-    if chunk_seconds is None:
-        chunk_seconds = PROVIDER_CHUNK_SECONDS
     whole = directory / "voice-whole.mp3"
     normalize_audio(source, whole, runner=runner)
     duration = _audio_duration(whole)
