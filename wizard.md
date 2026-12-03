@@ -1,10 +1,10 @@
 ---
 wizard: 0.2
 id: wizard-voice-service
-name: Voice
+name: Voice Service
 type: service
 category: system
-tags: [audio, dictation]
+tags: [audio, writing]
 version: 0.2.2-rc1.app5
 license: MIT
 summary: Dictation modes, local corrections and durable voice jobs over the installed speech engine.

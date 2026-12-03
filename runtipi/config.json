@@ -1,5 +1,5 @@
 {
-  "name": "Voice",
+  "name": "Voice Service",
   "id": "wizard-voice-service",
   "wizard_type": "service",
   "available": true,
