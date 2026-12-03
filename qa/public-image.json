@@ -1,21 +1,21 @@
 {
   "image": "ghcr.io/humanitylabs-org/wizard-voice-service",
-  "sha": "bd2f2c914b0b29a1410338a6b7cfe0fbf84bf50b",
-  "index": "sha256:91cb4785443fe5da124cdb749a2d712d0f9caff882b5e157af90467b9f444d80",
+  "sha": "531a93afb0ba139205b9ba37f3188b3b16b46816",
+  "index": "sha256:f419f1646f5de8f69238c21a21907d9c9358f817ccbd89c9460665f7c69dc6c1",
   "anonymous": true,
   "platforms": {
     "amd64": {
-      "manifest": "sha256:c08b81a23852099107b9b0285c8571096082e73877033b1537122c64808f192a",
-      "config": "sha256:af670eee220c93a51015759b7f0d6d9de1a0182e439d44ef031044357af9e1d1"
+      "manifest": "sha256:e8386be88dc8f22d7775952a3bcc5f1cbaf449e8bcf351b772728440fc6c8281",
+      "config": "sha256:76712d858ab1916d83ecd4dfcad4a628535f0352f9b65a185c033a3a84d2920c"
     },
     "arm64": {
-      "manifest": "sha256:5c42988eb240b70861958cee2d88115cf107d8cbcd084bcf14bc41dbee20dd5f",
-      "config": "sha256:7cd4854adb62f280630c27667d0262422acd4ad16550da1be76851a3ba62bfaf"
+      "manifest": "sha256:a72359ea344e65fbacb7de621d6310244d4a3ff1c6da3be4ebb9470ebbb6270e",
+      "config": "sha256:a5d041008f2b7f1f0008a4b38ce566223c7af9edcd238dfafd57a5d923ab89ac"
     }
   },
-  "publication_run": "https://github.com/humanitylabs-org/wizard-voice-service/actions/runs/44932447470",
-  "publish_job": "https://github.com/humanitylabs-org/wizard-voice-service/actions/runs/44932447470/job/136931871461",
-  "anonymous_job": "https://github.com/humanitylabs-org/wizard-voice-service/actions/runs/44932447470/job/136933214440",
+  "publication_run": "https://github.com/humanitylabs-org/wizard-voice-service/actions/runs/47079504120",
+  "publish_job": "https://github.com/humanitylabs-org/wizard-voice-service/actions/runs/47079504120/job/144159462095",
+  "anonymous_job": "https://github.com/humanitylabs-org/wizard-voice-service/actions/runs/47079504120/job/144162464024",
   "runner": "thales-wizard-voice-service",
   "visibility": "public"
 }
