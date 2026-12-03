@@ -37,6 +37,8 @@ def _merged_postprocess(raw_postprocess: object) -> dict[str, object]:
 APPROVED_PROVIDERS = {"tinfoil", "openai-compatible", "parakeet"}
 APPROVED_REALTIME_STT_PROVIDERS = {"tinfoil", "openai-compatible"}
 APPROVED_CONVERSATION_PROVIDERS = {"tinfoil", "openai-realtime"}
+# Both run behind the same attested loopback proxy (wizard-voice-service#21, #17).
+TINFOIL_MODELS = ("voxtral-small-24b", "whisper-large-v3-turbo")
 
 
 class ProviderConfigurationError(RuntimeError):
@@ -308,8 +310,8 @@ def load_provider_config(
 
     if name == "tinfoil":
         base_url = str(selected.get("proxy_url") or "http://127.0.0.1:3301").strip()
-        if model != "voxtral-small-24b":
-            raise ProviderConfigurationError("Tinfoil model must be voxtral-small-24b")
+        if model not in TINFOIL_MODELS:
+            raise ProviderConfigurationError("Tinfoil model must be voxtral-small-24b or whisper-large-v3-turbo")
         parsed = urlparse(base_url)
         if parsed.scheme != "http" or parsed.hostname not in {"127.0.0.1", "localhost"}:
             raise ProviderConfigurationError("Tinfoil attestation proxy must be loopback HTTP")

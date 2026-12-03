@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sys
 import tempfile
 import threading
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -16,6 +18,7 @@ from config import ProviderConfigurationError, load_provider_config
 from control import VoiceControlError, no_op_patch, require_admin_token, safe_capabilities, safe_voice_config
 from jobs import DEFAULT_DATA_DIR, VoiceJobConflict, VoiceJobError, VoiceJobStore, VoiceJobWorker
 from providers import NoSpeechError, ProviderError, route_transcription
+import voice_timing
 
 MAX_AUDIO_BYTES = int(os.environ.get("WIZARD_STT_MAX_AUDIO_BYTES", str(32 * 1024 * 1024)))
 
@@ -161,13 +164,76 @@ def _retain_failure(temp_path: Path, suffix: str, reason: str) -> None:
         pass
 
 
+PRIVATE_BUFFER_MAX_BYTES = 25 * 1024 * 1024
+
+
+def _buffer_private(temp_path: Path, suffix: str, mode: str, result) -> None:
+    """Hand a copy of a successful recording and its transcript to an owner-private buffer
+    (for example the Airlock app's voice inbox) so it can be replayed or audited later
+    through an owner-approved release. Off unless WIZARD_VOICE_PRIVATE_BUFFER_DIR is set
+    (wizard-voice-service#21). The audio is written first; the JSON sidecar last and
+    atomically, so its presence marks a complete pair. Never changes the response."""
+    import secrets
+    import shutil
+    import time as _time
+
+    target_dir = os.environ.get("WIZARD_VOICE_PRIVATE_BUFFER_DIR", "").strip()
+    modes = {m.strip() for m in os.environ.get("WIZARD_VOICE_PRIVATE_BUFFER_MODES", "dictation,verbatim").split(",") if m.strip()}
+    if not target_dir or mode not in modes:
+        return
+    try:
+        size = temp_path.stat().st_size
+        if size > PRIVATE_BUFFER_MAX_BYTES or not (result.text or "").strip():
+            return
+        folder = Path(target_dir)
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        stem = _time.strftime("%Y%m%dT%H%M%SZ", _time.gmtime()) + "-" + secrets.token_hex(4)
+        ext = suffix if suffix.startswith(".") and suffix[1:].isalnum() else ".bin"
+        audio = folder / f"{stem}{ext}"
+        shutil.copyfile(temp_path, audio)
+        audio.chmod(0o600)
+        meta = {"created": _time.strftime("%Y-%m-%dT%H:%M:%SZ", _time.gmtime()), "mode": mode, "text": result.text,
+                "provider": result.provider, "model": result.model, "bytes": size, "audio": audio.name,
+                "partial": bool(getattr(result, "partial", False)),
+                "dropped_seconds": float(getattr(result, "dropped_seconds", 0.0) or 0.0)}
+        part = folder / f".{stem}.json.part"
+        part.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+        part.chmod(0o600)
+        os.replace(part, folder / f"{stem}.json")
+    except Exception as exc:  # noqa: BLE001 - the private buffer must never change the response
+        try:
+            print(f"wizard-stt private buffer skipped: {type(exc).__name__}", file=sys.stderr, flush=True)
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def _transcribe_upload(file: UploadFile, language: str, prompt: str = "", mode: str = "dictation") -> dict[str, object]:
+    """One content-free wizard_voice_timing line per request (wizard-voice-service#21)."""
+    started = time.perf_counter()
+    metrics = {"audio_seconds": None, "chunk_count": 0, "normalize_ms": None, "chunks": []}
+    token = voice_timing.CURRENT.set(metrics)
+    status = "error"
+    try:
+        response = _transcribe_upload_impl(file, language, prompt, mode)
+        status = "partial" if response.get("partial") else "ok"
+        return response
+    except HTTPException as exc:
+        status = "no_speech" if exc.status_code == 422 else "error"
+        metrics["http_status"] = exc.status_code
+        raise
+    finally:
+        voice_timing.emit(metrics, started, status)
+        voice_timing.CURRENT.reset(token)
+
+
+def _transcribe_upload_impl(file: UploadFile, language: str, prompt: str = "", mode: str = "dictation") -> dict[str, object]:
     from voice_rules import MODES
     if mode not in MODES:
         raise HTTPException(status_code=400, detail="unknown transcription mode")
     suffix = Path(file.filename or "recording.wav").suffix[:12] or ".wav"
     total = 0
     temp_path: Path | None = None
+    digest = hashlib.sha256()
     try:
         with tempfile.NamedTemporaryFile(prefix="wizard-stt-", suffix=suffix, delete=False) as handle:
             temp_path = Path(handle.name)
@@ -179,6 +245,10 @@ def _transcribe_upload(file: UploadFile, language: str, prompt: str = "", mode: 
                 if total > MAX_AUDIO_BYTES:
                     raise HTTPException(status_code=413, detail="audio too large")
                 handle.write(chunk)
+                digest.update(chunk)
+        metrics = voice_timing.CURRENT.get()
+        if metrics is not None:
+            metrics["audio_id"] = digest.hexdigest()[:12]
         if total == 0:
             raise HTTPException(status_code=400, detail="audio is empty")
         try:
@@ -208,6 +278,7 @@ def _transcribe_upload(file: UploadFile, language: str, prompt: str = "", mode: 
                 file=sys.stderr, flush=True,
             )
             _retain_failure(temp_path, suffix, f"partial: {result.dropped_seconds} s left out")
+        _buffer_private(temp_path, suffix, mode, result)
         return response
     finally:
         if temp_path is not None:

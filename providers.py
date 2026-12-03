@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import http.client
 import json
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextvars import copy_context
 import os
 import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -17,10 +19,11 @@ from typing import Callable, Sequence
 
 from dotenv import dotenv_values
 
-from config import ProviderConfig, ProviderConfigurationError, is_local_transcriber, load_provider_config
+from config import TINFOIL_MODELS, ProviderConfig, ProviderConfigurationError, is_local_transcriber, load_provider_config
 from postprocess import apply_transcription_postprocess
-from stt_refusal import _APOLOGY_ONLY, _PATTERN, _SORRY, REFUSAL_CODE, is_assistant_refusal
+from stt_refusal import _APOLOGY_ONLY, _CLOSER_PATTERN, _PATTERN, _SORRY, REFUSAL_CODE, is_assistant_refusal
 from speech_gate import SpeechGateError, SpeechReading, detect_no_speech
+import voice_timing
 
 
 def is_refusal_opener(text: str) -> bool:
@@ -40,6 +43,9 @@ PROVIDER_CHUNK_SECONDS = max(
     30,
     min(780, int(os.environ.get("WIZARD_STT_PROVIDER_CHUNK_SECONDS", "720"))),
 )
+# An owner who sets the slice length (the owner box: 30 s) gets notes longer
+# than it sliced at that length; unset keeps whole-note-first (#21).
+SLICE_LENGTH_SET = bool(os.environ.get("WIZARD_STT_PROVIDER_CHUNK_SECONDS", "").strip())
 
 
 CHUNK_CONCURRENCY = max(
@@ -56,12 +62,92 @@ SEGMENT_ATTEMPT_TIMEOUT = max(
 )
 SEGMENT_SPLIT_MIN_SECONDS = 8.0
 WHOLE_NOTE_SECONDS = 120.0
+# Hedged slice reads (wizard-voice-service#21): a slice still running after this
+# many seconds gets one second attempt on the same route and model. Off (0)
+# unless WIZARD_STT_HEDGE_DELAY_SECONDS is set (the owner box: 6), so other
+# installs make no new provider calls.
+try:
+    HEDGE_DELAY_SECONDS = max(0.0, float(os.environ.get("WIZARD_STT_HEDGE_DELAY_SECONDS", "0") or 0))
+except ValueError:
+    HEDGE_DELAY_SECONDS = 0.0
 # Even two maximum-sized adjacent spans plus context fit a 120 s join reread.
 MAX_SEGMENT_SECONDS = 45
 
 
 class ProviderError(RuntimeError):
     pass
+
+
+def _record_chunk(row: dict) -> None:
+    """Add one content-free per-slice timing row; never raises."""
+    try:
+        metrics = voice_timing.CURRENT.get()
+        if metrics is not None:
+            metrics["chunks"].append(dict(row, chunk=voice_timing.CHUNK.get()))
+    except Exception:  # noqa: BLE001 - diagnostics never change a transcription
+        pass
+
+
+def _hedged_transcribe_chunk(audio, config, api_key, prompt=""):
+    """First validated result wins, at most two attempts in flight.
+
+    Fast failures keep the old error contract (no new immediate retry). Once
+    the hedge has fired, a refusal/error cannot beat the other valid reading.
+    The duplicate gets only the original deadline's remaining HTTP budget.
+    Never join the losing worker on the response path; it has its own timeout,
+    and once discarded it starts no follow-up recovery calls.
+    """
+    started = time.monotonic()
+    fired = False
+    winner = None
+    pool = None
+    discarded = threading.Event()
+    cancel_token = voice_timing.DISCARDED.set(discarded)
+    try:
+        if HEDGE_DELAY_SECONDS <= 0 or HEDGE_DELAY_SECONDS >= config.timeout:
+            result = _transcribe_chunk(audio, config, api_key, prompt)
+            winner = 1
+            return result
+        pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="wizard-stt-hedge")
+        first = pool.submit(copy_context().run, _transcribe_chunk, audio, config, api_key, prompt)
+        done, _ = wait([first], timeout=HEDGE_DELAY_SECONDS)
+        if done or first.done():
+            result = first.result()
+            winner = 1
+            return result
+        fired = True
+        remaining = max(0.001, config.timeout - (time.monotonic() - started))
+        second = pool.submit(copy_context().run, _transcribe_chunk, audio,
+                             replace(config, timeout=remaining), api_key, prompt)
+        pending = {first: 1, second: 2}
+        errors = {}
+        while pending:
+            done, _ = wait(pending, return_when=FIRST_COMPLETED)
+            for future in sorted(done, key=lambda f: pending[f]):
+                number = pending.pop(future)
+                try:
+                    result = future.result()
+                except Exception as exc:  # noqa: BLE001 - the other attempt may still be valid
+                    errors[number] = exc
+                    continue
+                winner = number
+                return result
+        # The primary error is the same one callers used to receive.
+        raise errors[1]
+    finally:
+        discarded.set()  # Stop losing-attempt recovery calls, not the winner's caller.
+        voice_timing.DISCARDED.reset(cancel_token)
+        if pool is not None:
+            pool.shutdown(wait=False, cancel_futures=True)
+        _record_chunk({"provider_ms": round((time.monotonic() - started) * 1000, 1),
+                       "hedge_fired": fired, "hedge_won": winner == 2,
+                       "attempts": 2 if fired else 1, "ok": winner is not None})
+
+
+def _check_discarded() -> None:
+    event = voice_timing.DISCARDED.get()
+    if event is not None and event.is_set():
+        raise ProviderError("discarded hedge attempt")
 
 
 class NoSpeechError(ProviderError):
@@ -161,7 +247,15 @@ def normalize_audio_chunks(
     """
     whole = directory / "voice-whole.mp3"
     normalize_audio(source, whole, runner=runner)
-    if _audio_duration(whole) <= WHOLE_NOTE_SECONDS:
+    duration = _audio_duration(whole)
+    try:
+        metrics = voice_timing.CURRENT.get()
+        if metrics is not None:
+            metrics["audio_seconds"] = round(duration, 3)
+    except Exception:  # noqa: BLE001
+        pass
+    whole_limit = min(WHOLE_NOTE_SECONDS, chunk_seconds) if SLICE_LENGTH_SET else WHOLE_NOTE_SECONDS
+    if duration <= whole_limit:
         return [whole]
     return _segment_audio(whole, target_seconds=min(MAX_SEGMENT_SECONDS, max(30, chunk_seconds)))
 
@@ -425,6 +519,30 @@ _ASSISTANT_VOICE = re.compile(
 )
 
 
+def _agreed_uncertainty_speech(first: str, second: str) -> bool:
+    """Allow literal uncertainty only with exact independent word agreement.
+
+    The canonical classifier also matches ordinary "I'm not sure what you're
+    asking ..." speech. Apologies, inability and assistant boilerplate stay
+    closed; a substantive clean continuation is required on both readings.
+    """
+    def words(text):
+        return _WORD_RE.findall(text.lower().replace("\u2019", "'"))
+
+    if words(first) != words(second):
+        return False
+    for text in (first, second):
+        match = _PATTERN.match(text)
+        if (not match or match.group("apology")
+                or not re.match(r"i(?:['\u2019]m|\s+am)\s+not\s+sure\b", match.group("core"), re.I)):
+            return False
+        tail = text[match.end():]
+        if (len(words(tail)) < 8 or is_assistant_refusal(tail)
+                or _CLOSER_PATTERN.search(text) or _ASSISTANT_VOICE.search(text)):
+            return False
+    return True
+
+
 def _recover_refusal(audio: Path, config: ProviderConfig, api_key: str, rejected: str,
                      prompt: str, timeout: float) -> str:
     """A refusal-classified chunk is either an assistant answer or genuine speech
@@ -451,6 +569,10 @@ def _recover_refusal(audio: Path, config: ProviderConfig, api_key: str, rejected
     if (not is_assistant_refusal(second) and not _ASSISTANT_VOICE.search(second)
             and plausible(second)):
         return second
+    if (plausible(rejected) and plausible(second)
+            and _agreed_uncertainty_speech(rejected, second)):
+        # The speaker's own literal "I'm not sure ..." words (#21).
+        return VerifiedSpeech(rejected)
     if (_same_words(rejected, second) and plausible(rejected) and not is_refusal_opener(rejected)
             and not _ASSISTANT_VOICE.search(rejected) and not is_refusal_opener(second)):
         return VerifiedSpeech(rejected)
@@ -490,6 +612,14 @@ def _verbatim_recovery(audio: Path, config: ProviderConfig, api_key: str, durati
 
 
 def _request_text(audio: Path, config: ProviderConfig, api_key: str, prompt: str = "") -> str:
+    """One transcription request; a discarded hedge attempt starts none."""
+    _check_discarded()
+    text = _request_text_once(audio, config, api_key, prompt)
+    _check_discarded()
+    return text
+
+
+def _request_text_once(audio: Path, config: ProviderConfig, api_key: str, prompt: str = "") -> str:
     """One transcription request; returns cleaned non-empty text or raises ProviderError."""
     if config.name == "parakeet":
         from parakeet_adapter import request_transcription
@@ -672,7 +802,7 @@ def _transcribe_segment(
         raise ProviderError("transcription deadline exceeded")
     attempt = replace(config, timeout=min(remaining, SEGMENT_ATTEMPT_TIMEOUT))
     try:
-        return _transcribe_chunk(audio, attempt, api_key, prompt)
+        return _hedged_transcribe_chunk(audio, attempt, api_key, prompt)
     except ProviderError as exc:
         if not (_is_timeout(exc) and depth < 2):
             raise
@@ -682,8 +812,8 @@ def _transcribe_segment(
             if remaining < 1:
                 raise ProviderError("transcription deadline exceeded") from exc
             retry_prompt = _RECHECK_PROMPT if prompt != _RECHECK_PROMPT else ""
-            return _transcribe_chunk(audio, replace(attempt, timeout=min(attempt.timeout, remaining)),
-                                     api_key, retry_prompt)
+            return _hedged_transcribe_chunk(audio, replace(attempt, timeout=min(attempt.timeout, remaining)),
+                                            api_key, retry_prompt)
     texts = []
     parts = _split_segment(audio)
     left_out: list[int] = []
@@ -705,7 +835,7 @@ def transcribe(source: Path, config: ProviderConfig, *, api_key: str, prompt: st
     if config.name == "tinfoil":
         if config.endpoint != "http://127.0.0.1:3301/v1/audio/transcriptions" and config.endpoint != "http://localhost:3301/v1/audio/transcriptions":
             raise ProviderError("Tinfoil attestation route must be loopback-only")
-        if config.model != "voxtral-small-24b":
+        if config.model not in TINFOIL_MODELS:
             raise ProviderError("Tinfoil transcription model is not approved")
     elif config.name not in {"openai-compatible", "parakeet"}:
         raise ProviderError(f"unsupported provider: {config.name}")
@@ -714,8 +844,16 @@ def transcribe(source: Path, config: ProviderConfig, *, api_key: str, prompt: st
 
     started = time.perf_counter()
     deadline = time.monotonic() + config.timeout
+    metrics = voice_timing.CURRENT.get()
     with tempfile.TemporaryDirectory(prefix="wizard-stt-") as directory:
-        chunks = normalize_audio_chunks(source, Path(directory))
+        normalizing = time.perf_counter()
+        try:
+            chunks = normalize_audio_chunks(source, Path(directory))
+        finally:
+            if metrics is not None:
+                metrics["normalize_ms"] = round((time.perf_counter() - normalizing) * 1000, 1)
+        if metrics is not None:
+            metrics["chunk_count"] = len(chunks)
 
         dropped: list[float] = []  # seconds left out inside re-split slices
         left_out: list[int] = []  # top-level slices left out
@@ -733,7 +871,9 @@ def transcribe(source: Path, config: ProviderConfig, *, api_key: str, prompt: st
             readings = [_read(index, chunk) for index, chunk in enumerate(chunks, start=1)]
         else:
             with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="wizard-stt-gate") as pool:
-                readings = list(pool.map(_read, range(1, len(chunks) + 1), chunks))
+                readings = [future.result() for future in [
+                    pool.submit(copy_context().run, _read, index, chunk)
+                    for index, chunk in enumerate(chunks, start=1)]]
         if all(reading.no_speech for reading in readings):
             # Nothing in the note reads as speech, in any view: no provider call,
             # so loud noise can never come back as invented words.
@@ -761,6 +901,7 @@ def transcribe(source: Path, config: ProviderConfig, *, api_key: str, prompt: st
                 return text
 
         def _chunk_text(index: int, chunk: Path) -> str | None:
+            voice_timing.CHUNK.set(index)
             reading = readings[index - 1]
             try:
                 if len(chunks) == 1:
@@ -789,7 +930,7 @@ def transcribe(source: Path, config: ProviderConfig, *, api_key: str, prompt: st
             ordered = [_chunk_text(index, chunk) for index, chunk in enumerate(chunks, start=1)]
         else:
             with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="wizard-stt-chunk") as pool:
-                futures = [pool.submit(_chunk_text, index, chunk)
+                futures = [pool.submit(copy_context().run, _chunk_text, index, chunk)
                            for index, chunk in enumerate(chunks, start=1)]
                 ordered = []
                 try:

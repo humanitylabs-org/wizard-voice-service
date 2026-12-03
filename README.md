@@ -183,7 +183,10 @@ otherwise it uses `$XDG_DATA_HOME/wizard-voice` (default `~/.local/share`).
 Other operational options remain `WIZARD_STT_MAX_AUDIO_BYTES` (32 MiB default),
 `WIZARD_STT_PROVIDER_CHUNK_SECONDS`, `WIZARD_STT_CHUNK_CONCURRENCY`,
 `WIZARD_STT_SEGMENT_TIMEOUT_SECONDS`, `WIZARD_VOICE_ALLOWED_HOSTS`, and
-`WIZARD_VOICE_ADMIN_TOKEN`. Admin config remains authenticated and read-only
+`WIZARD_VOICE_ADMIN_TOKEN`. Each upload logs one content-free
+`wizard_voice_timing {json}` line to stderr (audio seconds, normalise ms,
+per-slice provider ms, hedge fired/won, attempts, status, a 12-character audio
+id; never transcript text). Admin config remains authenticated and read-only
 (exact no-op PATCH); rule management is CLI-only. The optional Linux `reconcile`
 module is a legacy realtime-unit adapter, not needed for standalone service use.
 
@@ -192,7 +195,9 @@ module is a legacy realtime-unit adapter, not needed for standalone service use.
 ### Context-preserving transcription (0.2.1rc2 candidate)
 
 Notes up to 120 seconds are normalized to the same mono 16 kHz / 64 kbps MP3
-and attempted whole, even when the legacy chunk override is 30 seconds.
+and attempted whole. An owner who sets `WIZARD_STT_PROVIDER_CHUNK_SECONDS`
+(the owner box: 30) gets notes longer than that cut into overlapping slices of
+that length (at most 45 s); unset, nothing changes.
 Longer notes use that override as a **fallback target**, clamped to 30–45
 seconds. Cuts prefer the nearest energy pause within five seconds and retain
 up to four seconds on each side. The existing acoustic speech gate still runs.
@@ -284,6 +289,8 @@ ASR adapter, `jobs.py` durable state, `config.py`/`control.py` configuration,
 | `WIZARD_VOICE_ENV`, `TINFOIL_API_KEY` | Secret-manager/env-file reference, provider credential |
 | `WIZARD_VOICE_ADMIN_TOKEN` | Optional local admin credential |
 | `WIZARD_VOICE_RETAIN_FAILED_AUDIO` | Explicit opt-in for legacy failure spooling |
+| `WIZARD_STT_HEDGE_DELAY_SECONDS` | Off unless set (owner box: 6). A slice still running after this many seconds gets one second attempt on the same provider and model; first valid reading wins |
+| `WIZARD_VOICE_PRIVATE_BUFFER_DIR`, `WIZARD_VOICE_PRIVATE_BUFFER_MODES` | Off unless set. Copies each successful note's audio, then an atomic `.json` sidecar with its text, to an owner-private folder (modes default `dictation,verbatim`); never changes the response |
 
 ## Future opt-in seam (inactive)
 
