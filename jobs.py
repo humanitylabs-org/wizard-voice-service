@@ -114,6 +114,12 @@ class VoiceJobStore:
                     ON voice_jobs(state, next_attempt_at, accepted_at);
                 """
             )
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(voice_jobs)")}
+            # wizard-voice-service#16: a job whose transcript left audio out says so.
+            if "partial" not in columns:
+                conn.execute("ALTER TABLE voice_jobs ADD COLUMN partial INTEGER NOT NULL DEFAULT 0")
+            if "dropped_seconds" not in columns:
+                conn.execute("ALTER TABLE voice_jobs ADD COLUMN dropped_seconds REAL NOT NULL DEFAULT 0")
             conn.execute("UPDATE voice_jobs SET state='accepted' WHERE state='processing'")
         os.chmod(self.db_path, 0o600)
 
@@ -207,6 +213,7 @@ class VoiceJobStore:
             return None
         result = dict(row)
         result["destination_params"] = json.loads(str(result["destination_params"]))
+        result["partial"] = bool(result.get("partial"))
         result.pop("audio_path", None)
         result.pop("next_attempt_at", None)
         return result
@@ -249,9 +256,11 @@ class VoiceJobStore:
             conn.execute(
                 """
                 UPDATE voice_jobs SET state='completed',transcript=?,provider=?,model=?,latency_ms=?,
-                    config_hash=?,error=NULL,updated_at=?,completed_at=? WHERE job_id=?
+                    config_hash=?,error=NULL,partial=?,dropped_seconds=?,updated_at=?,completed_at=? WHERE job_id=?
                 """,
-                (result.text, result.provider, result.model, result.latency_ms, config_hash, now, now, job_id),
+                (result.text, result.provider, result.model, result.latency_ms, config_hash,
+                 int(bool(getattr(result, "partial", False))), float(getattr(result, "dropped_seconds", 0.0) or 0.0),
+                 now, now, job_id),
             )
 
     def fail(self, job_id: str, error: str, *, attempts: int, max_attempts: int = 3) -> None:

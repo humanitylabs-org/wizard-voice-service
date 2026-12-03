@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import tempfile
 import threading
 from contextlib import asynccontextmanager
@@ -188,12 +189,22 @@ def _transcribe_upload(file: UploadFile, language: str, prompt: str = "", mode: 
         except ProviderError as exc:
             _retain_failure(temp_path, suffix, str(exc))
             raise HTTPException(status_code=502, detail=str(exc)[:500]) from exc
-        return {
+        response: dict[str, object] = {
             "text": result.text,
             "provider": result.provider,
             "model": result.model,
             "latency_ms": result.latency_ms,
+            # A transcript that left audio out says so (wizard-voice-service#16).
+            "partial": bool(result.partial),
+            "dropped_seconds": float(result.dropped_seconds),
         }
+        if result.partial:
+            print(
+                f"wizard-stt partial dropped_seconds={result.dropped_seconds} latency_ms={result.latency_ms}",
+                file=sys.stderr, flush=True,
+            )
+            _retain_failure(temp_path, suffix, f"partial: {result.dropped_seconds} s left out")
+        return response
     finally:
         if temp_path is not None:
             temp_path.unlink(missing_ok=True)
