@@ -46,6 +46,7 @@ py-modules = [
   "profile_cli",
   "parakeet_adapter",
   "wizard_switches",
+  "voice_timing",
 ]
 
 [tool.setuptools.data-files]
