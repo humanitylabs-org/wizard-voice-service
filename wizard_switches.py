@@ -14,7 +14,13 @@ import threading
 from pathlib import Path
 from urllib.parse import urlsplit
 
-SWITCHES = []
+SWITCHES = [
+    {'id': 'tinfoil-slice-retry', 'name': 'Retry a failed slice on Whisper',
+     'description': 'When one slice of a voice note still fails on Tinfoil (for example two upstream 502s), read '
+                    'that slice once more on the other approved Tinfoil model, whisper-large-v3-turbo, before the '
+                    'whole note fails. Same attested route; never another provider.',
+     'default': False, 'issues': ['humanitylabs-org/wizard-voice-service#17']},
+]
 CONTRACT = 'wizard.app-switches/1'
 _LOCAL = {'localhost', '127.0.0.1', '::1', '[::1]', '0.0.0.0'}
 _lock = threading.Lock()

@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.error
@@ -87,6 +88,10 @@ class TranscriptionResult:
     # True when audio with sound in it was left out of the text (never silently).
     partial: bool = False
     dropped_seconds: float = 0.0
+    # Slices that failed upstream on the main model and were read once on
+    # TINFOIL_RETRY_MODEL instead (switch tinfoil-slice-retry, wizard-voice-service#17).
+    retried_slices: tuple[str, ...] = ()
+    retry_model: str = ""
 
 
 def _clean(value: object) -> str:
@@ -549,6 +554,29 @@ def _transcribe_chunk(audio: Path, config: ProviderConfig, api_key: str, prompt:
     return text
 
 
+# wizard-voice-service#17, behind the off-by-default switch tinfoil-slice-retry:
+# a slice that still fails upstream on Tinfoil (after the proxy's own hedge) is
+# read once more on the other approved Tinfoil model, on the same attested
+# loopback route, before the whole note fails. Never another provider.
+SLICE_RETRY_SWITCH = "tinfoil-slice-retry"
+TINFOIL_RETRY_MODEL = "whisper-large-v3-turbo"
+_UPSTREAM_FAILURE = re.compile(
+    r"returned HTTP (?:5\d\d|429)\b|route unavailable|returned invalid transcription response")
+
+
+def _slice_retry_config(config: ProviderConfig) -> ProviderConfig | None:
+    """The retry route for this config, or None when the retry does not apply."""
+    if config.name != "tinfoil" or config.model != "voxtral-small-24b" or not config.attested:
+        return None
+    try:
+        from wizard_switches import switch_on
+        if not switch_on(SLICE_RETRY_SWITCH):
+            return None
+    except Exception:  # noqa: BLE001 - an unreadable switch file means off
+        return None
+    return replace(config, model=TINFOIL_RETRY_MODEL)
+
+
 def _reading(value: object) -> SpeechReading:
     """The gate's reading; a plain verdict counts as quiet, non-silent audio."""
     return value if isinstance(value, SpeechReading) else SpeechReading(bool(value))
@@ -711,16 +739,36 @@ def transcribe(source: Path, config: ProviderConfig, *, api_key: str, prompt: st
             # so loud noise can never come back as invented words.
             raise NoSpeechError("No speech detected")
 
+        retried: list[str] = []
+
+        def _read_slice(index: int, chunk: Path) -> str | None:
+            try:
+                return _transcribe_segment(chunk, config, api_key, prompt, deadline=deadline, dropped=dropped)
+            except ProviderError as exc:
+                retry = _slice_retry_config(config)
+                if retry is None or not _UPSTREAM_FAILURE.search(str(exc)) or deadline - time.monotonic() < 1:
+                    raise
+                label = f"{index}/{len(chunks)}"
+                print(f"wizard-stt slice-retry slice={label} model={retry.model} after={str(exc)[:160]!r}",
+                      file=sys.stderr, flush=True)
+                try:
+                    # depth=2: exactly one attempt on the retry model, no further splits.
+                    text = _transcribe_segment(chunk, retry, api_key, prompt, depth=2,
+                                               deadline=deadline, dropped=dropped)
+                except ProviderError as second:
+                    raise ProviderError(f"{exc}; retry on {retry.model} failed: {second}") from second
+                retried.append(label)
+                return text
+
         def _chunk_text(index: int, chunk: Path) -> str | None:
             reading = readings[index - 1]
             try:
                 if len(chunks) == 1:
-                    return _transcribe_segment(chunk, config, api_key, prompt, deadline=deadline, dropped=dropped)
+                    return _read_slice(index, chunk)
                 marks: list[float] = []
                 text = _slice_text(
                     reading, chunk, config, dropped=marks,
-                    transcribe_part=lambda: _transcribe_segment(
-                        chunk, config, api_key, prompt, deadline=deadline, dropped=dropped),
+                    transcribe_part=lambda: _read_slice(index, chunk),
                     last=index == len(chunks),
                 )
                 if marks:
@@ -771,6 +819,8 @@ def transcribe(source: Path, config: ProviderConfig, *, api_key: str, prompt: st
         latency_ms=round((time.perf_counter() - started) * 1000, 1),
         partial=bool(left_out or dropped),
         dropped_seconds=dropped_seconds,
+        retried_slices=tuple(sorted(retried, key=lambda s: int(s.split("/")[0]))),
+        retry_model=TINFOIL_RETRY_MODEL if retried else "",
     )
 
 
