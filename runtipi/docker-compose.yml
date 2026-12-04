@@ -1,11 +1,11 @@
-# Multi-arch image built from main 1ee67571f221e407e740b253a1c5272977c6c7d9.
+# Multi-arch image built from main 128596f883b544a85cc87e372783911e05beee6c.
 # Anonymous digest + full-SHA tag pulls verified for both architectures.
 x-runtipi:
   schema_version: 2
   overrides: []
 services:
   wizard-voice-service:
-    image: ghcr.io/humanitylabs-org/wizard-voice-service@sha256:a5e45a84da2bd1bc3d266c0770961829e6d8d71045aa44e74448b43c65afcaa8
+    image: ghcr.io/humanitylabs-org/wizard-voice-service@sha256:627319b6871d9f703ae3af2bc1ee029ebd4f309c4a0e57dad74c5748841fb003
     user: "1000:1000"
     read_only: true
     cap_drop: [ALL]
