@@ -160,3 +160,74 @@ def test_real_api_room_noise_never_reaches_the_provider(monkeypatch,tmp_path):
         response=TestClient(server.app).post('/v1/audio/transcriptions',files={'file':(audio.name,audio.read_bytes())})
         assert response.status_code==422 and response.json()=={'detail':'No speech detected'}
     call.assert_not_called()
+
+# Real Wizard phone AAC notes start with ~0.33 s of exact zeros and a mic
+# fade-in (-76, -57, -50 dB ...). On 128596f the room level was read from those
+# frames (-120 dB), so 73 of 83 frames of room noise counted as voiced and the
+# note still reached Voxtral (#22, kicked back).
+PHONE_FADE=(-76,-57,-50,-46,-43)
+FIXTURES=__import__('pathlib').Path(__file__).parent/'fixtures'
+
+def _phone_note(seed, speech=None, peak_db=None, fade=PHONE_FADE, room_seconds=2.3):
+    rng_room=np.frombuffer(_room_noise(seed,seconds=room_seconds),'<i2').astype(np.float64)/32767
+    room=rng_room.copy()
+    if speech is not None:
+        need=12800+speech.size+8000
+        if need>room.size:
+            room=np.frombuffer(_room_noise(seed,seconds=need/16000),'<i2').astype(np.float64)/32767
+        room[12800:12800+speech.size]+=speech/np.max(np.abs(speech))*10**(peak_db/20)
+    level=20*np.log10(np.sqrt(np.mean(room**2)))
+    for index,db in enumerate(fade):
+        room[index*512:(index+1)*512]*=10**((db-level)/20)
+    audio=np.concatenate([np.zeros(int(0.33*16000)),room])
+    return (np.clip(audio,-1,1)*32767).astype('<i2').tobytes()
+
+def _speech(name):
+    import subprocess
+    raw=subprocess.run(['ffmpeg','-v','error','-i',str(FIXTURES/f'speech-{name}.opus'),'-ac','1','-ar','16000','-f','s16le','-'],capture_output=True,check=True).stdout
+    return np.frombuffer(raw,'<i2').astype(np.float64)/32768
+
+@pytest.mark.parametrize('seed',range(1,9))
+@pytest.mark.parametrize('fade',[PHONE_FADE,tuple(np.linspace(-76,-42,22)),()],ids=['fade','slow-fade','no-fade'])
+def test_real_detector_phone_shaped_room_noise_is_no_speech(seed,fade):
+    pcm=_phone_note(seed,fade=fade)
+    audio=np.frombuffer(pcm,'<i2').astype(np.float32)/32768
+    assert int(gate.voiced_frames(audio).sum())==0  # 73 on 128596f
+    reading=gate.read_pcm(pcm)
+    assert reading.no_speech is True and reading.voiced is False
+
+def test_room_level_ignores_digital_silence_and_fade_in():
+    levels=np.array([-120.0]*10+list(PHONE_FADE)+[-41.0,-42.0,-40.0]*20)
+    usable=gate.room_frames(levels)
+    assert not usable[:15].any() and usable[15:].all()
+
+@pytest.mark.parametrize('seed',[1,2,3,4])
+@pytest.mark.parametrize('name,peak_db',[('word',-12),('word',-20),('sentence',-1.6),('sentence',-20)])
+def test_real_detector_phone_shaped_speech_is_still_heard(seed,name,peak_db):
+    reading=gate.read_pcm(_phone_note(seed,_speech(name),peak_db))
+    assert reading.no_speech is False and reading.voiced is True
+
+def _aac(tmp_path,pcm,name):
+    import subprocess
+    raw=tmp_path/f'{name}.pcm';raw.write_bytes(pcm)
+    audio=tmp_path/f'{name}.m4a'
+    subprocess.run(['ffmpeg','-v','error','-y','-f','s16le','-ar','16000','-ac','1','-i',str(raw),'-c:a','aac',str(audio)],check=True)
+    return audio
+
+def test_real_api_phone_shaped_room_noise_never_reaches_the_provider(monkeypatch,tmp_path):
+    configure(monkeypatch);call=Mock(return_value='The fire broke out in the audience hall of the theater.')
+    monkeypatch.setattr(providers,'_transcribe_chunk',call)
+    for seed in (4,7):  # after the box's mp3 normalize, both read as speech on 128596f
+        audio=_aac(tmp_path,_phone_note(seed),f'room{seed}')
+        for _ in range(3):
+            response=TestClient(server.app).post('/v1/audio/transcriptions',files={'file':(audio.name,audio.read_bytes())})
+            assert response.status_code==422 and response.json()=={'detail':'No speech detected'}
+    call.assert_not_called()
+
+@pytest.mark.parametrize('name,peak_db',[('word',-20),('sentence',-1.6)])
+def test_real_api_phone_shaped_speech_is_transcribed(monkeypatch,tmp_path,name,peak_db):
+    configure(monkeypatch);call=Mock(return_value='Yes.')
+    monkeypatch.setattr(providers,'_transcribe_chunk',call)
+    audio=_aac(tmp_path,_phone_note(1,_speech(name),peak_db),name)
+    response=TestClient(server.app).post('/v1/audio/transcriptions',files={'file':(audio.name,audio.read_bytes())})
+    assert response.status_code==200 and call.called

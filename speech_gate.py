@@ -42,6 +42,19 @@ ROOM_PERCENTILE = 10        # the room level: the quieter frames around them
 # frames) does not.
 MIN_VOICED_FRAMES = 3
 FRAME = 512
+# Real phone notes start with ~0.33 s of exact-zero samples and then a mic
+# fade-in (-76, -57, -50 dB ...) before the room is heard (#22, kicked back).
+# Taken as "the room", those frames put it at -120 dB and every frame of room
+# noise then read as voiced. The room level therefore ignores frames below
+# ROOM_FLOOR_DB (digital silence) and the fade-in after the start and
+# after each such stretch: frames still more than LEAD_IN_BELOW_DB under the
+# note's typical level, at least LEAD_IN_MIN_FRAMES and at most
+# LEAD_IN_MAX_FRAMES of them.
+ROOM_FLOOR_DB = -90.0
+LEAD_IN_BELOW_DB = 6.0
+LEAD_IN_MIN_FRAMES = 5   # 160 ms
+LEAD_IN_MAX_FRAMES = 31  # 1 s
+MIN_ROOM_FRAMES = 8
 
 class SpeechGateError(RuntimeError):
     pass
@@ -95,17 +108,48 @@ def frame_levels(audio):
     frames = np.pad(audio, (0, count * FRAME - len(audio))).reshape(count, FRAME).astype(np.float64)
     return 10 * np.log10(np.mean(np.square(frames), axis=1) + 1e-12)
 
+def room_frames(levels):
+    """Frames that can tell the room level: not digital silence or a closed
+    mic, and not the fade-in after the start or after such a stretch."""
+    import numpy as np
+    live = levels >= ROOM_FLOOR_DB
+    usable = live.copy()
+    if not live.any():
+        return usable
+    typical = float(np.median(levels[live]))
+    index, count = 0, len(levels)
+    while index < count:
+        if index == 0 or not live[index - 1]:
+            while index < count and not live[index]:
+                index += 1
+            skipped = 0
+            while (index < count and skipped < LEAD_IN_MAX_FRAMES
+                   and (skipped < LEAD_IN_MIN_FRAMES or levels[index] < typical - LEAD_IN_BELOW_DB)):
+                if not live[index]:
+                    break
+                usable[index] = False
+                index += 1
+                skipped += 1
+            continue
+        index += 1
+    return usable
+
 def voiced_frames(audio):
     """Frames that stand VOICE_ABOVE_ROOM_DB above the room around them (the
     quieter frames of the surrounding ~5 s), the way syllables do. Read from
     the audio's own levels, so no gain changes it."""
     import numpy as np
     levels = frame_levels(audio)
+    usable = room_frames(levels)
+    live = levels >= ROOM_FLOOR_DB
     block = max(1, WINDOW_SAMPLES // FRAME)
     voiced = np.zeros(len(levels), dtype=bool)
     for start in range(0, max(1, len(levels) - block // 2), max(1, block // 2)):
         part = levels[start:start + block]
-        room = float(np.percentile(part, ROOM_PERCENTILE))
+        for mask in (usable[start:start + block], live[start:start + block], None):
+            if mask is None or int(mask.sum()) >= MIN_ROOM_FRAMES:
+                break
+        room = float(np.percentile(part if mask is None else part[mask], ROOM_PERCENTILE))
         voiced[start:start + block] |= part >= room + VOICE_ABOVE_ROOM_DB
     return voiced
 
