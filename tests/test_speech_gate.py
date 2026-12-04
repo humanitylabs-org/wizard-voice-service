@@ -39,14 +39,48 @@ def test_consecutive_evidence_preserves_short_words(monkeypatch,probabilities,ex
     monkeypatch.setattr(gate,'speech_probabilities',lambda audio:iter(probabilities))
     assert gate.has_possible_speech(np.zeros(16000,dtype=np.float32)) is expected
 
-def test_gain_normalized_second_pass_preserves_soft_speech(monkeypatch):
-    peaks=[]
-    def possible(audio):
+def _hears_only_when_boosted(peaks):
+    def probabilities(audio):
         peaks.append(float(np.max(np.abs(audio))))
-        return peaks[-1] > 0.1
-    monkeypatch.setattr(gate,'has_possible_speech',possible)
-    assert gate.pcm_is_no_speech(np.full(16000,10,dtype='<i2').tobytes()) is False
-    assert len(peaks)==2 and peaks[1]>peaks[0]
+        for _ in range(0,len(audio),512):
+            yield 0.9 if peaks[-1] > 0.1 else 0.05
+    return probabilities
+
+def test_gain_normalized_second_pass_preserves_soft_speech(monkeypatch):
+    # Soft syllables (about 20 dB above a faint room) the detector only hears
+    # once the audio is boosted still count as speech.
+    peaks=[]
+    monkeypatch.setattr(gate,'speech_probabilities',_hears_only_when_boosted(peaks))
+    rng=np.random.default_rng(1)
+    audio=rng.normal(0,3,32000)
+    for start in range(4000,28000,6000):
+        audio[start:start+3000]+=rng.normal(0,40,3000)
+    assert gate.pcm_is_no_speech(audio.astype('<i2').tobytes()) is False
+    assert len(peaks)>=2 and peaks[1]>peaks[0]
+
+def test_boosted_steady_room_noise_is_not_speech(monkeypatch):
+    # wizard-voice-service#22: the gain-normalized view boosted room hum x11.6
+    # and every frame read as speech. Steady noise has no voiced frames, so a
+    # boosted view alone never makes it speech.
+    peaks=[]
+    monkeypatch.setattr(gate,'speech_probabilities',_hears_only_when_boosted(peaks))
+    audio=np.random.default_rng(2).normal(0,30,int(2.65*16000))
+    reading=gate.read_pcm(audio.astype('<i2').tobytes())
+    assert reading.no_speech is True and reading.voiced is False
+    assert len(peaks)>=2 and peaks[1]>peaks[0]  # the boosted view did hear "speech"
+
+def test_unsure_raw_reading_of_room_noise_is_not_speech(monkeypatch):
+    # The owner's note: raw Silero 0.35-0.54 on 19 of 83 frames of room noise.
+    monkeypatch.setattr(gate,'speech_probabilities',lambda audio:iter([0.54 if i%4 else 0.2 for i in range(0,len(audio),512)]))
+    audio=np.random.default_rng(3).normal(0,290,int(2.65*16000))
+    assert gate.pcm_is_no_speech(audio.astype('<i2').tobytes()) is True
+
+def test_clear_detector_reading_is_speech_even_without_pauses(monkeypatch):
+    # Speech in steady loud noise has little level contrast; a clearly sure
+    # detector on the unboosted audio is enough.
+    monkeypatch.setattr(gate,'speech_probabilities',lambda audio:iter([0.95]*((len(audio)+511)//512)))
+    audio=np.random.default_rng(4).normal(0,3000,32000)
+    assert gate.pcm_is_no_speech(audio.astype('<i2').tobytes()) is False
 
 def test_corrupt_audio_fails_without_becoming_no_speech(tmp_path):
     p=tmp_path/'invalid.wav';p.write_bytes(b'invalid')
@@ -93,4 +127,36 @@ def test_gate_failure_does_not_call_provider_or_report_no_speech(monkeypatch,tmp
     with pytest.raises(providers.ProviderError,match='unavailable') as error:
         providers.transcribe(tmp_path/'source',config,api_key='test')
     assert not isinstance(error.value,providers.NoSpeechError)
+    call.assert_not_called()
+
+def _room_noise(seed, seconds=2.65):
+    """Room murmur: hum-like tones drifting in pitch and level, plus hiss, at
+    about -41 dB RMS (wizard-voice-service#22). No voice."""
+    rng=np.random.default_rng(seed)
+    t=np.arange(int(seconds*16000))/16000
+    audio=np.zeros(t.size)
+    for _ in range(8):
+        f0=rng.uniform(90,250)
+        audio+=np.sin(2*np.pi*f0*t*(1+0.05*np.sin(2*np.pi*rng.uniform(2,6)*t)))*(0.5+0.5*np.sin(2*np.pi*rng.uniform(1,4)*t))
+    audio+=rng.normal(size=t.size)
+    audio=audio/np.sqrt(np.mean(audio**2))*10**(-41/20)
+    return (audio*32767).astype('<i2').tobytes()
+
+@pytest.mark.parametrize('seed',[1,2,3,4])
+def test_real_detector_room_noise_is_no_speech(seed):
+    # On main the real detector heard speech in each of these (boosted view),
+    # and Voxtral filled it with an invented sentence.
+    reading=gate.read_pcm(_room_noise(seed))
+    assert reading.no_speech is True and reading.voiced is False
+
+def test_real_api_room_noise_never_reaches_the_provider(monkeypatch,tmp_path):
+    import subprocess
+    configure(monkeypatch);call=Mock(return_value='The fire broke out in the audience hall of the theater.')
+    monkeypatch.setattr(providers,'_transcribe_chunk',call)
+    raw=tmp_path/'room.pcm';raw.write_bytes(_room_noise(2))
+    audio=tmp_path/'room.m4a'
+    subprocess.run(['ffmpeg','-v','error','-y','-f','s16le','-ar','16000','-ac','1','-i',str(raw),'-c:a','aac',str(audio)],check=True)
+    for _ in range(3):
+        response=TestClient(server.app).post('/v1/audio/transcriptions',files={'file':(audio.name,audio.read_bytes())})
+        assert response.status_code==422 and response.json()=={'detail':'No speech detected'}
     call.assert_not_called()

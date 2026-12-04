@@ -26,6 +26,22 @@ WINDOW_STEP = WINDOW_SAMPLES // 2
 # Louder than this (RMS) is real sound: a sliced note sends it to the provider
 # even when the detector reads no speech (see providers._chunk_text).
 LOUD_RMS = 0.01  # -40 dBFS
+# wizard-voice-service#22: a 2.6 s note of room hum (-41 dB RMS) read as
+# speech, because Silero gives steady room noise 0.35-0.54 and, boosted x11.6
+# by the gain-normalized view, 0.6-0.9 on every frame; Voxtral then invented a
+# sentence. Detector evidence alone is therefore not enough. A run of possible
+# speech counts only when Silero is clearly sure of it on (near) unboosted
+# audio, or when its frames stand out above the room level around them the way
+# syllables do (soft speech over -41 dB room noise stands 15-19 dB above it;
+# steady room noise about 3 dB).
+SPEECH_CLEAR = 0.8          # mean probability over a run on unboosted audio
+CLEAR_MAX_GAIN = 4.0        # a view boosted more than this (12 dB) is never "clearly sure"
+VOICE_ABOVE_ROOM_DB = 10.0  # a voiced frame is this far above the room level
+ROOM_PERCENTILE = 10        # the room level: the quieter frames around them
+# About 100 ms of voicing: a short word has it, a knock or click (one or two
+# frames) does not.
+MIN_VOICED_FRAMES = 3
+FRAME = 512
 
 class SpeechGateError(RuntimeError):
     pass
@@ -72,12 +88,64 @@ def has_possible_speech(audio) -> bool:
             return True
     return False
 
-def has_possible_speech_in_windows(audio) -> bool:
+def frame_levels(audio):
+    """Energy of each 32 ms detector frame, in dB."""
+    import numpy as np
+    count = (len(audio) + FRAME - 1) // FRAME
+    frames = np.pad(audio, (0, count * FRAME - len(audio))).reshape(count, FRAME).astype(np.float64)
+    return 10 * np.log10(np.mean(np.square(frames), axis=1) + 1e-12)
+
+def voiced_frames(audio):
+    """Frames that stand VOICE_ABOVE_ROOM_DB above the room around them (the
+    quieter frames of the surrounding ~5 s), the way syllables do. Read from
+    the audio's own levels, so no gain changes it."""
+    import numpy as np
+    levels = frame_levels(audio)
+    block = max(1, WINDOW_SAMPLES // FRAME)
+    voiced = np.zeros(len(levels), dtype=bool)
+    for start in range(0, max(1, len(levels) - block // 2), max(1, block // 2)):
+        part = levels[start:start + block]
+        room = float(np.percentile(part, ROOM_PERCENTILE))
+        voiced[start:start + block] |= part >= room + VOICE_ABOVE_ROOM_DB
+    return voiced
+
+def speech_runs(audio):
+    """Yields (start, end, mean probability) for each run of >=
+    MIN_SPEECH_FRAMES consecutive frames the detector reads as possible
+    speech, as soon as the run ends, so a caller can stop early."""
+    start, total, index = None, 0.0, -1
+    for index, probability in enumerate(speech_probabilities(audio)):
+        if probability >= SPEECH_POSSIBLE:
+            if start is None:
+                start, total = index, 0.0
+            total += probability
+            continue
+        if start is not None and index - start >= MIN_SPEECH_FRAMES:
+            yield start, index, total / (index - start)
+        start = None
+    end = index + 1
+    if start is not None and end - start >= MIN_SPEECH_FRAMES:
+        yield start, end, total / (end - start)
+
+def heard_speech(audio, *, gain: float = 1.0, voiced=None) -> bool:
+    """Possible speech the detector is clearly sure of on (near) unboosted
+    audio, or that is voiced: at least MIN_VOICED_FRAMES of the run's frames
+    stand out above the room (#22). `gain` is how much `audio` was boosted."""
+    for start, end, mean in speech_runs(audio):
+        if gain <= CLEAR_MAX_GAIN and mean >= SPEECH_CLEAR:
+            return True
+        if voiced is None:
+            voiced = voiced_frames(audio)
+        if int(voiced[start:end].sum()) >= MIN_VOICED_FRAMES:
+            return True
+    return False
+
+def has_possible_speech_in_windows(audio, *, gain: float = 1.0) -> bool:
     """Short overlapping windows, each read with fresh detector state."""
     if len(audio) <= WINDOW_SAMPLES:
         return False  # The whole-audio pass already was a fresh short read.
     for start in range(0, len(audio) - WINDOW_STEP, WINDOW_STEP):
-        if has_possible_speech(audio[start:start + WINDOW_SAMPLES]):
+        if heard_speech(audio[start:start + WINDOW_SAMPLES], gain=gain):
             return True
     return False
 
@@ -86,6 +154,9 @@ class SpeechReading:
     no_speech: bool
     digital_silence: bool = False
     rms: float = 0.0
+    # Some frames stand out above the room the way speech does (#22). A loud
+    # slice the detector reads as silent reaches the provider only when voiced.
+    voiced: bool = True
 
     def __bool__(self) -> bool:  # truthy exactly when the gate reads no speech
         return self.no_speech
@@ -114,16 +185,19 @@ def read_pcm(pcm: bytes) -> SpeechReading:
     rms = float(np.sqrt(np.mean(np.square(audio, dtype=np.float64))))
     if len(audio) < MIN_SAMPLES:
         return SpeechReading(False, rms=rms)  # Preserve short words and cut-off syllables.
-    if has_possible_speech(audio):
-        return SpeechReading(False, rms=rms)
-    # A second, gain-normalized view protects softly spoken audio from being discarded.
+    mask = voiced_frames(audio)
+    voiced = int(mask.sum()) >= MIN_VOICED_FRAMES
+    if heard_speech(audio, voiced=mask):
+        return SpeechReading(False, rms=rms, voiced=voiced)
+    # A second, gain-normalized view protects softly spoken audio from being
+    # discarded; boosted room noise alone never counts (#22).
     gain = min(1000.0, max(1.0, 0.8 / peak))
     louder = audio * gain if gain > 1.0 else audio
-    if gain > 1.0 and has_possible_speech(louder):
-        return SpeechReading(False, rms=rms)
-    if has_possible_speech_in_windows(louder):
-        return SpeechReading(False, rms=rms)
-    return SpeechReading(True, rms=rms)
+    if gain > 1.0 and heard_speech(louder, gain=gain, voiced=mask):
+        return SpeechReading(False, rms=rms, voiced=voiced)
+    if has_possible_speech_in_windows(louder, gain=gain):
+        return SpeechReading(False, rms=rms, voiced=voiced)
+    return SpeechReading(True, rms=rms, voiced=voiced)
 
 def detect_no_speech(source: Path) -> SpeechReading:
     """Truthy when the file holds no speech; also says whether it is digital

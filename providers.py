@@ -762,9 +762,12 @@ def _slice_text(
     loud slice it reads as silent still goes to the provider, and only an empty
     provider reading counts as silence. Digital silence is skipped. A quiet
     slice the detector reads as silent (also in fresh short windows) is left
-    out and its seconds are reported, so the result is marked partial.
+    out and its seconds are reported, so the result is marked partial. So is
+    a loud slice in which no frame stands out above the room (#22): steady
+    noise the detector hears nothing in never goes to the provider, which
+    would fill it with invented words.
     """
-    if reading.no_speech and (reading.digital_silence or not reading.loud):
+    if reading.no_speech and (reading.digital_silence or not reading.loud or not reading.voiced):
         if not reading.digital_silence:
             dropped.append(1.0)
         return None
