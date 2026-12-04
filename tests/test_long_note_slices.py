@@ -29,9 +29,12 @@ CONFIG = ProviderConfig(
 )
 
 
-def _fixture(path: Path, seconds: float, quiet: tuple[float, float] | None = None) -> Path:
-    """Continuous loud sound near full scale (about -12 dBFS RMS)."""
-    af = "volume=0.5"
+def _fixture(path: Path, seconds: float, quiet: tuple[float, float] | None = None,
+             steady: bool = False) -> Path:
+    """Continuous loud sound near full scale (about -12 dBFS RMS). It rises and
+    falls four times a second like syllables (wizard-voice-service#22: real
+    speech stands out above the room); `steady` leaves it flat, like a fan."""
+    af = "volume=0.5" if steady else "volume=0.5,tremolo=f=4:d=0.95"
     if quiet:
         af += f",volume=enable='between(t,{quiet[0]},{quiet[1]})':volume=0.0005"
     subprocess.run(
@@ -145,6 +148,19 @@ def test_loud_slice_the_detector_never_hears_still_reaches_the_provider(monkeypa
     body = _post(_fixture(tmp_path / "loud.webm", 67)).json()
     assert sorted(service["sent"]) == sorted(service["spans"])
     assert body["text"].split()[0] == "w0" and body["partial"] is False
+
+
+def test_loud_steady_noise_slice_never_reaches_the_provider(monkeypatch, tmp_path, service):
+    # wizard-voice-service#22 (belt and braces): a loud slice the detector
+    # hears nothing in, with no frame standing out above the room (a fan, room
+    # hum), is not sent: the model would fill it with invented words. It is
+    # left out and reported, never delivered as the owner's words.
+    _speech_heard_only_in_last_slice(monkeypatch, service)
+    body = _post(_fixture(tmp_path / "fan.webm", 67, steady=True)).json()
+    last = sorted(service["spans"], key=lambda name: service["spans"][name][0])[-1]
+    assert service["sent"] == [last]
+    assert body["partial"] is True and body["dropped_seconds"] > 0
+    assert body["text"].split()[0] != "w0"
 
 
 def test_long_loud_note_with_no_speech_anywhere_is_still_no_speech(monkeypatch, tmp_path, service):
