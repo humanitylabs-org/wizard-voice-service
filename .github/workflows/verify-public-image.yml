@@ -31,8 +31,8 @@ jobs:
         env:
           # Write-once public voice fixture; PR jobs never build on the worker.
           IMAGE: ghcr.io/humanitylabs-org/wizard-voice-service
-          IMAGE_SHA: ${{ inputs.image_sha || 'bd42f789fa3ab184171112d1d884a1719a7734b4' }}
-          DIGEST: ${{ inputs.digest || 'sha256:d916a1bec38ab0905059523fb44b8f1dc59cb447c8db1e83a4123d1537a9d568' }}
+          IMAGE_SHA: ${{ inputs.image_sha || 'cdabe626df9f650ef72b77880866048d17e1d234' }}
+          DIGEST: ${{ inputs.digest || 'sha256:1a88bc87f209834042c6f8cd8dd9a5ed488dec39f3bf9c2edd0c87522a188bfb' }}
           RELEASE_TAG: ${{ inputs.release_tag }}
         run: >-
           python3 scripts/ci/ghcr_image.py verify
