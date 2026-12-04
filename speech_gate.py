@@ -171,16 +171,32 @@ def speech_runs(audio):
     if start is not None and end - start >= MIN_SPEECH_FRAMES:
         yield start, end, total / (end - start)
 
+def longest_stretch(mask) -> int:
+    """Length of the longest stretch of consecutive True frames."""
+    longest = current = 0
+    for value in mask:
+        current = current + 1 if value else 0
+        longest = max(longest, current)
+    return longest
+
 def heard_speech(audio, *, gain: float = 1.0, voiced=None) -> bool:
     """Possible speech the detector is clearly sure of on (near) unboosted
     audio, or that is voiced: at least MIN_VOICED_FRAMES of the run's frames
-    stand out above the room (#22). `gain` is how much `audio` was boosted."""
+    stand out above the room (#22). `gain` is how much `audio` was boosted.
+    On a boosted view (gain > CLEAR_MAX_GAIN) those frames must be
+    consecutive, held like a syllable (~100 ms): the owner's real empty phone
+    note had one long boosted run with exactly 3 scattered frames above the
+    room (bumps, not syllables), while his real speech holds 5+ in a row."""
     for start, end, mean in speech_runs(audio):
         if gain <= CLEAR_MAX_GAIN and mean >= SPEECH_CLEAR:
             return True
         if voiced is None:
             voiced = voiced_frames(audio)
-        if int(voiced[start:end].sum()) >= MIN_VOICED_FRAMES:
+        run = voiced[start:end]
+        if gain > CLEAR_MAX_GAIN:
+            if longest_stretch(run) >= MIN_VOICED_FRAMES:
+                return True
+        elif int(run.sum()) >= MIN_VOICED_FRAMES:
             return True
     return False
 
