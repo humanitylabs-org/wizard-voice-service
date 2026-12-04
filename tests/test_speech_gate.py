@@ -82,6 +82,49 @@ def test_clear_detector_reading_is_speech_even_without_pauses(monkeypatch):
     audio=np.random.default_rng(4).normal(0,3000,32000)
     assert gate.pcm_is_no_speech(audio.astype('<i2').tobytes()) is False
 
+def _boosted_run_probabilities(gain_seen):
+    # The owner's real empty note (#22, kicked back twice): raw Silero finds
+    # no run; the x11.6 boosted view finds one run, frames 30-83, mean 0.66.
+    def probabilities(audio):
+        boosted=float(np.max(np.abs(audio)))>0.1
+        gain_seen.append(boosted)
+        for index in range(0,len(audio),512):
+            frame=index//512
+            yield 0.66 if boosted and frame>=30 else 0.05
+    return probabilities
+
+def _mask(frames,count=83):
+    mask=np.zeros(count,dtype=bool)
+    mask[list(frames)]=True
+    return mask
+
+def test_isolated_voiced_frames_in_a_boosted_run_are_not_speech(monkeypatch):
+    seen=[]
+    monkeypatch.setattr(gate,'speech_probabilities',_boosted_run_probabilities(seen))
+    audio=np.full(83*512,0.5,dtype=np.float32)  # "boosted" by the stub's reading
+    assert gate.heard_speech(audio,gain=11.6,voiced=_mask([43,44,82])) is False
+    assert gate.heard_speech(audio,gain=11.6,voiced=_mask([40,50,60,70,80])) is False
+    # A held syllable: three voiced frames in a row (~100 ms) is speech.
+    assert gate.heard_speech(audio,gain=11.6,voiced=_mask([43,44,45])) is True
+    assert gate.heard_speech(audio,gain=11.6,voiced=_mask([35,36,37,38,39,60,61])) is True
+    # Unboosted runs keep the old count (scattered frames still count there).
+    assert gate.heard_speech(audio,gain=1.0,voiced=_mask([43,44,82])) is True
+
+def test_owner_shaped_empty_note_with_scattered_bumps_is_no_speech(monkeypatch):
+    # End to end through read_pcm: 0.33 s of zeros, room noise at about
+    # -41 dB, 3 scattered frames above the room, as on the owner's note.
+    seen=[]
+    monkeypatch.setattr(gate,'speech_probabilities',_boosted_run_probabilities(seen))
+    monkeypatch.setattr(gate,'voiced_frames',lambda audio:_mask([43,44,82],(len(audio)+511)//512))
+    audio=np.random.default_rng(22).normal(0,290,83*512)
+    audio[:int(0.33*16000)]=0
+    reading=gate.read_pcm(np.clip(audio,-32768,32767).astype('<i2').tobytes())
+    assert reading.no_speech is True
+    assert seen==[False,True]  # the boosted view did find the run
+    # The same note with the bumps held for 3 frames in a row is speech.
+    monkeypatch.setattr(gate,'voiced_frames',lambda audio:_mask([43,44,45],(len(audio)+511)//512))
+    assert gate.read_pcm(np.clip(audio,-32768,32767).astype('<i2').tobytes()).no_speech is False
+
 def test_corrupt_audio_fails_without_becoming_no_speech(tmp_path):
     p=tmp_path/'invalid.wav';p.write_bytes(b'invalid')
     with pytest.raises(gate.SpeechGateError):gate.detect_no_speech(p)
