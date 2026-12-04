@@ -153,12 +153,17 @@ def test_join_reread_still_must_agree_with_next_neighbour(monkeypatch,tmp_path):
 
 
 def test_join_window_cannot_expand_without_bound(monkeypatch,tmp_path):
+    # Over 120 s: no union reread. Both sides are read again up to / from one
+    # cut inside the overlap and joined there without overlap (#34), never a failure.
     chunks=p.ContextSegments([tmp_path/'a',tmp_path/'b'],tmp_path/'whole',[(0,90),(82,172)])
-    request=Mock()
+    render=Mock(); request=Mock(side_effect=['the left side','the right side'])
+    monkeypatch.setattr(p,'_render_span',render)
     monkeypatch.setattr(p,'_transcribe_chunk',request)
-    with pytest.raises(p.ProviderError,match='safe limit'):
-        p._reconcile_segments(['disputed left','disputed right'],chunks,CONFIG,'test','',float('inf'))
-    request.assert_not_called()
+    dropped=[]
+    result=p._reconcile_segments(['disputed left','disputed right'],chunks,CONFIG,'test','',float('inf'),dropped)
+    assert result=='the left side the right side'
+    assert [c.args[1:3] for c in render.call_args_list]==[(0,86),(86,172)]
+    assert request.call_count==2 and dropped==[]
 
 
 def test_join_reread_failure_does_not_return_partial_transcript(monkeypatch,tmp_path):
@@ -170,14 +175,15 @@ def test_join_reread_failure_does_not_return_partial_transcript(monkeypatch,tmp_
 
 
 def test_join_reread_count_is_bounded(monkeypatch,tmp_path):
+    # One reread per seam at most (five seams: five rereads), never per note.
     chunks=p.ContextSegments([tmp_path/str(i) for i in range(6)],tmp_path/'whole',
                              [(i*10,i*10+14) for i in range(6)])
     request=Mock(return_value='Still unrelated words')
     monkeypatch.setattr(p,'_render_span',Mock())
     monkeypatch.setattr(p,'_transcribe_chunk',request)
-    with pytest.raises(p.ProviderError,match='transcript_seam_unresolved'):
-        p._reconcile_segments([f'part {i}' for i in range(6)],chunks,CONFIG,'test','',float('inf'))
-    assert request.call_count==4
+    result=p._reconcile_segments([f'part {i}' for i in range(6)],chunks,CONFIG,'test','',float('inf'),[])
+    assert result=='Still unrelated words'
+    assert request.call_count==5
 
 
 def test_unresolved_seam_job_retains_original_without_partial_success(tmp_path):

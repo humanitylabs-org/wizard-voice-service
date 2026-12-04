@@ -200,15 +200,23 @@ and attempted whole. An owner who sets `WIZARD_STT_PROVIDER_CHUNK_SECONDS`
 that length (at most 45 s); unset, nothing changes.
 Longer notes use that override as a **fallback target**, clamped to 30–45
 seconds. Cuts prefer the nearest energy pause within five seconds and retain
-up to four seconds on each side. The existing acoustic speech gate still runs.
+up to four seconds on each side; each slice's start and end then move to the
+quietest moment within a second (relative to the take's own level), so a
+recording in a noisy room is not sliced mid-word. The existing acoustic
+speech gate still runs.
 
 Adjacent readings join only on a unique, exact word suffix/prefix (ignoring
 case/punctuation), with at least three distinct words. Repeated or conflicting
 seams are not guessed. A conflict rereads the union of the two adjacent audio
 spans on the same selected provider/model, without supplying either proposed
-transcript. A reread must still agree with its neighbours. Each split group
-allows at most four union rereads, each at most 120 seconds of audio; exhaustion
-or ambiguity returns `transcript_seam_unresolved`, never a partial success.
+transcript. A reread must still agree with its neighbours. Every seam may be
+reread once, each window at most 120 seconds of audio (there is no note-wide
+cap). A seam that still does not agree is a fact about the audio, so it never
+fails the note with a retryable error: both sides are read again up to and
+from one cut at the quietest moment of their overlap and joined there. Only
+when the request deadline leaves no time for that is a side left out, and the
+answer says so (`partial: true`, `dropped_seconds`). Upstream or network faults
+of a reread still fail the note.
 Repeated speech outside an agreed overlap is not deduplicated.
 
 Each provider attempt is capped by `WIZARD_STT_SEGMENT_TIMEOUT_SECONDS`

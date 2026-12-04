@@ -280,8 +280,69 @@ def _pause_centres(audio: Path) -> list[float]:
     return pauses
 
 
-def _segment_spans(duration: float, pauses: list[float], target_seconds: float) -> list[tuple[float, float]]:
-    """Continuous coverage, pause nearest target, and bounded bilateral context."""
+QUIET_FRAME_SECONDS = 0.02
+QUIET_WINDOW_SECONDS = 0.25
+
+
+def _quiet_levels(audio: Path):
+    """Smoothed energy per 20 ms frame, to start and stop slices in quiet.
+
+    A phone take in a room never drops below the absolute pause threshold
+    (wizard-voice-service#34: one pause in 500 s), so every slice edge used to
+    land on the fixed mark, mid-word, and the slices on both sides heard
+    different words. Relative quiet (the lowest energy near the mark) is where
+    a breath or a gap between words is, whatever the room level.
+    """
+    import numpy as np
+
+    rate = 10000
+    try:
+        result = subprocess.run(
+            ["ffmpeg", "-nostdin", "-v", "error", "-i", str(audio), "-ac", "1", "-ar", str(rate),
+             "-f", "s16le", "-"],
+            capture_output=True, timeout=300, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode or not result.stdout:
+        return None
+    samples = np.frombuffer(result.stdout[: len(result.stdout) // 2 * 2], dtype="<i2").astype(np.float64)
+    frame = int(rate * QUIET_FRAME_SECONDS)
+    count = len(samples) // frame
+    if count < 2:
+        return None
+    energy = (samples[: count * frame].reshape(count, frame) ** 2).mean(axis=1)
+    width = max(1, int(round(QUIET_WINDOW_SECONDS / QUIET_FRAME_SECONDS)))
+    return np.convolve(energy, np.ones(width) / width, mode="same")
+
+
+def _quiet_point(levels, target: float, radius: float) -> float | None:
+    """Centre of the quietest 0.25 s within radius of target (nearest on ties)."""
+    if levels is None:
+        return None
+    lo = max(0, int((target - radius) / QUIET_FRAME_SECONDS))
+    hi = min(len(levels), int((target + radius) / QUIET_FRAME_SECONDS) + 1)
+    if hi - lo < 1:
+        return None
+    window = levels[lo:hi]
+    floor = float(window.min())
+    best = min((i for i in range(len(window)) if float(window[i]) <= floor),
+               key=lambda i: abs((lo + i + 0.5) * QUIET_FRAME_SECONDS - target))
+    return round((lo + best + 0.5) * QUIET_FRAME_SECONDS, 3)
+
+
+EDGE_SNAP_SECONDS = 1.0
+
+
+def _segment_spans(duration: float, pauses: list[float], target_seconds: float,
+                   quiet: Callable[[float, float], float | None] | None = None) -> list[tuple[float, float]]:
+    """Continuous coverage, pause nearest target, and bounded bilateral context.
+
+    Each slice's own edges (cut minus/plus the overlap) are where a reading
+    starts and stops, so they move to the quietest moment within a second
+    (``quiet``, #34): an edge in the middle of a word makes the two slices
+    hear different words there, and their overlap can never agree exactly.
+    """
     cuts = [0.0]
     while duration - cuts[-1] > target_seconds + 5:
         target = cuts[-1] + target_seconds
@@ -291,18 +352,25 @@ def _segment_spans(duration: float, pauses: list[float], target_seconds: float) 
         cuts.append(cut)
     cuts.append(duration)
     overlap = min(4.0, target_seconds / 4)
-    return [(max(0.0, a - overlap) if i else 0.0,
-             min(duration, b + overlap) if i < len(cuts) - 2 else duration)
+    snap = min(EDGE_SNAP_SECONDS, overlap / 2)
+
+    def edge(mark: float) -> float:
+        found = quiet(mark, snap) if quiet is not None else None
+        return found if found is not None and abs(found - mark) <= snap else mark
+
+    return [(max(0.0, edge(a - overlap)) if i else 0.0,
+             min(duration, edge(b + overlap)) if i < len(cuts) - 2 else duration)
             for i, (a, b) in enumerate(zip(cuts, cuts[1:]))]
 
 
 class ContextSegments(list[Path]):
     """Request-local normalized source and time spans for bounded seam rereads."""
 
-    def __init__(self, paths: list[Path], audio: Path, spans: list[tuple[float, float]]):
+    def __init__(self, paths: list[Path], audio: Path, spans: list[tuple[float, float]], levels=None):
         super().__init__(paths)
         self.audio = audio
         self.spans = spans
+        self.levels = levels
 
 
 def _render_span(audio: Path, start: float, end: float, out: Path) -> None:
@@ -318,13 +386,15 @@ def _render_span(audio: Path, start: float, end: float, out: Path) -> None:
 
 def _segment_audio(audio: Path, *, target_seconds: float) -> list[Path]:
     duration = _audio_duration(audio)
-    spans = _segment_spans(duration, _pause_centres(audio), target_seconds)
+    levels = _quiet_levels(audio)
+    spans = _segment_spans(duration, _pause_centres(audio), target_seconds,
+                           quiet=lambda target, radius: _quiet_point(levels, target, radius))
     parts = []
     for index, (start, end) in enumerate(spans):
         out = audio.with_name(f"{audio.stem}-split{index}.mp3")
         _render_span(audio, start, end, out)
         parts.append(out)
-    return ContextSegments(parts, audio, spans)
+    return ContextSegments(parts, audio, spans, levels)
 
 
 _SEAM_WORD = re.compile(r"\w+(?:['’]\w+)*", re.UNICODE)
@@ -341,7 +411,7 @@ def _join_overlap(left: str, right: str) -> str:
     b = [m.group().casefold().replace('’', "'") for m in matches]
     lengths = [n for n in range(3, min(len(a), len(b), 80) + 1) if a[-n:] == b[:n]]
     if len(lengths) != 1:
-        raise ProviderError("transcript_seam_unresolved: retry with original audio")
+        raise ProviderError("transcript_seam_unresolved: overlapping readings differ")
     n = lengths[0]
     anchor = b[:n]
     count = lambda words: sum(words[i:i+n] == anchor for i in range(len(words)-n+1))
@@ -373,22 +443,60 @@ def _join_segments(ordered: Sequence[str | None]) -> str | None:
     return VerifiedSpeech(result) if result is not None and verified else result
 
 
+MAX_JOIN_WINDOW_SECONDS = 120
+
+
+def _join_with_cuts(ordered: Sequence[str | None], cuts: Sequence[bool]) -> str | None:
+    """Like ``_join_segments``, but seam ``i`` in ``cuts`` joins without overlap:
+    its right side was read again from where the left side's audio ends."""
+    result = None
+    previous = None
+    verified = False
+    for index, text in enumerate(ordered):
+        if text is not None:
+            verified = verified or isinstance(text, VerifiedSpeech)
+            if result is None:
+                result = text
+            elif previous is None or cuts[index - 1]:
+                result = _clean(result + " " + text)
+            else:
+                joined = _join_overlap(previous, text)
+                result += joined[len(previous):]
+        previous = text
+    return VerifiedSpeech(result) if result is not None and verified else result
+
+
 def _reconcile_segments(
     ordered: list[str | None], chunks: list[Path], config: ProviderConfig,
-    api_key: str, prompt: str, deadline: float,
+    api_key: str, prompt: str, deadline: float, dropped: list[float] | None = None,
 ) -> str | None:
     """Reread a conflicting adjacent pair from audio, never from proposed text.
 
-    At most four union-window requests per group, each <=120 s of audio and
-    inside the original request deadline. A merged reading must still agree
-    with its neighbours; otherwise fail explicitly without a partial result.
+    Every seam may be reread once as one union window (<=120 s, inside the
+    request deadline); a merged reading must still agree with its neighbours,
+    so it can be merged on, never past the window limit. The budget is per
+    seam, not per note (wizard-voice-service#34: a 500 s phone take had five
+    conflicting seams and a note-wide cap of four failed it on every try).
+
+    A seam that still cannot be joined exactly is a fact about this audio, so
+    resending it gives the same failure. It never fails the note: the right
+    side is read once more from where the left side's audio ends, and the two
+    readings are put together without overlap. With no time left for that,
+    the right side's text is left out and its seconds are reported in
+    ``dropped`` (the note is marked partial). Only upstream or network faults
+    of a reread still fail the note.
     """
     texts = list(ordered)
-    spans = list(chunks.spans) if isinstance(chunks, ContextSegments) else []
-    for attempt in range(5):
+    if not isinstance(chunks, ContextSegments):
+        # No source spans: nothing can be reread; join exactly or fail.
+        return _join_segments(texts)
+    spans = list(chunks.spans)
+    cuts = [False] * max(0, len(texts) - 1)
+    rereads = 0
+    while True:
         conflict = None
         for index, (left, right) in enumerate(zip(texts, texts[1:])):
-            if left is None or right is None:
+            if left is None or right is None or cuts[index]:
                 continue
             try:
                 _join_overlap(left, right)
@@ -396,25 +504,63 @@ def _reconcile_segments(
                 conflict = index
                 break
         if conflict is None:
-            return _join_segments(texts)
-        if not isinstance(chunks, ContextSegments) or attempt == 4:
-            raise ProviderError("transcript_seam_unresolved: retry with original audio")
+            return _join_with_cuts(texts, cuts)
         i = conflict
         start, end = spans[i][0], spans[i+1][1]
-        if end - start > 120:
-            raise ProviderError("transcript_seam_unresolved: join window exceeds safe limit")
-        if deadline - time.monotonic() < 1:
+        if end - start <= MAX_JOIN_WINDOW_SECONDS and deadline - time.monotonic() >= 1:
+            window = chunks.audio.with_name(f"{chunks.audio.stem}-join{rereads}.mp3")
+            rereads += 1
+            _render_span(chunks.audio, start, end, window)
+            remaining = deadline - time.monotonic()
+            if remaining >= 1:
+                text = _transcribe_chunk(window, replace(config, timeout=min(remaining, SEGMENT_ATTEMPT_TIMEOUT)),
+                                         api_key, prompt)
+                texts[i:i+2] = [text]
+                spans[i:i+2] = [(start, end)]
+                del cuts[i]
+                continue
+        left_start, left_end = spans[i]
+        right_start, right_end = spans[i+1]
+        # Cut once, in the quietest moment both sides heard, and read each side
+        # again up to / from there, so no word is cut in half or heard twice.
+        middle = (max(left_start, right_start) + min(left_end, right_end)) / 2
+        reach = max(0.0, (min(left_end, right_end) - max(left_start, right_start)) / 2 - 0.25)
+        cut = _quiet_point(getattr(chunks, "levels", None), middle, reach)
+        cut = middle if cut is None else cut
+        print(f"wizard-stt seam-cut seam={i + 1} at={cut:.2f}s window={end - start:.1f}s",
+              file=sys.stderr, flush=True)
+        if deadline - time.monotonic() >= 1:
+            readings = []
+            for side, (a, b) in (("l", (left_start, cut)), ("r", (cut, right_end))):
+                if b - a < 0.25:
+                    readings.append(None)
+                    continue
+                part = chunks.audio.with_name(f"{chunks.audio.stem}-cut{rereads}{side}.mp3")
+                _render_span(chunks.audio, a, b, part)
+                remaining = deadline - time.monotonic()
+                if remaining < 1:
+                    break
+                try:
+                    readings.append(_transcribe_chunk(
+                        part, replace(config, timeout=min(remaining, SEGMENT_ATTEMPT_TIMEOUT)), api_key, prompt))
+                except ProviderError as exc:
+                    if str(exc) != f"{config.name} returned no transcript":
+                        raise
+                    readings.append(None)
+            rereads += 1
+            if len(readings) == 2:
+                texts[i:i+2] = readings
+                spans[i:i+2] = [(left_start, cut), (cut, right_end)]
+                cuts[i] = True
+                continue
+        if dropped is None:
             raise ProviderError("transcription deadline exceeded")
-        window = chunks.audio.with_name(f"{chunks.audio.stem}-join{attempt}.mp3")
-        _render_span(chunks.audio, start, end, window)
-        remaining = deadline - time.monotonic()
-        if remaining < 1:
-            raise ProviderError("transcription deadline exceeded")
-        text = _transcribe_chunk(window, replace(config, timeout=min(remaining, SEGMENT_ATTEMPT_TIMEOUT)),
-                                 api_key, prompt)
-        texts[i:i+2] = [text]
-        spans[i:i+2] = [(start, end)]
-    raise AssertionError("unreachable")
+        # Out of time: keep everything already read, leave this side out, say so.
+        following = spans[i+2][0] if i + 2 < len(spans) and texts[i+2] is not None else right_end
+        dropped.append(round(max(0.0, min(right_end, following) - left_end), 1))
+        print(f"wizard-stt seam-drop seam={i + 1} seconds={dropped[-1]}", file=sys.stderr, flush=True)
+        texts[i+1] = None
+        cuts[i] = True
 
 
 TAIL_STUB_SECONDS = 0.25
@@ -831,7 +977,7 @@ def _transcribe_segment(
             left_out.append(index)
     if dropped is not None and left_out:
         dropped.append(_uncovered_seconds(parts, left_out))
-    return _reconcile_segments(texts, parts, config, api_key, prompt, deadline)
+    return _reconcile_segments(texts, parts, config, api_key, prompt, deadline, dropped)
 
 
 def transcribe(source: Path, config: ProviderConfig, *, api_key: str, prompt: str = "") -> TranscriptionResult:
@@ -944,7 +1090,7 @@ def transcribe(source: Path, config: ProviderConfig, *, api_key: str, prompt: st
                         future.cancel()
                     raise
         transcripts = [text for text in ordered if text is not None]
-        joined = _reconcile_segments(ordered, chunks, config, api_key, prompt, deadline)
+        joined = _reconcile_segments(ordered, chunks, config, api_key, prompt, deadline, dropped)
         dropped_seconds = round(_uncovered_seconds(chunks, sorted(left_out)) + sum(dropped), 1)
 
     if not transcripts:
