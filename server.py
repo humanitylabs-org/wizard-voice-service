@@ -269,7 +269,7 @@ def _transcribe_upload_impl(file: UploadFile, language: str, prompt: str = "", m
             "dropped_seconds": float(result.dropped_seconds),
         }
         if getattr(result, "retried_slices", ()):
-            # Only present when a slice was read on the retry model (switch tinfoil-slice-retry, #17).
+            # Only present when a slice was read on the retry model (#17).
             response["retried_slices"] = list(result.retried_slices)
             response["retry_model"] = result.retry_model
         if result.partial:

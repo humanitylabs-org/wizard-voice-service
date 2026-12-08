@@ -109,8 +109,12 @@ def test_slice_3_failing_on_both_attempts_is_never_a_clean_200(note, monkeypatch
     capfd.readouterr()
     response = _post(note)
     assert response.status_code == 502
-    assert response.json()["detail"].startswith("tinfoil chunk 3/3 failed: tinfoil returned HTTP 502")
-    assert note["calls"].count(third) == 2  # hedged: both attempts went to the provider
+    detail = response.json()["detail"]
+    assert detail.startswith("tinfoil chunk 3/3 failed: tinfoil returned HTTP 502")
+    assert "retry on whisper-large-v3-turbo failed: tinfoil returned HTTP 502" in detail
+    # hedged: both attempts went to the provider on voxtral, then both again on
+    # the whisper-large-v3-turbo retry (wizard-voice-service#17), which also fails.
+    assert note["calls"].count(third) == 4
     row = _timing(capfd)
     assert row["status"] == "error" and row["chunks"][-1] == dict(row["chunks"][-1], hedge_fired=True, ok=False)
 
