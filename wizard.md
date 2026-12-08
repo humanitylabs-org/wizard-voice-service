@@ -5,7 +5,7 @@ name: Voice Service
 type: service
 category: system
 tags: [audio, writing]
-version: 0.2.2-rc1.app11
+version: 0.2.2-rc1.app12
 license: MIT
 summary: Dictation modes, local corrections and durable voice jobs over the installed speech engine.
 source: https://github.com/humanitylabs-org/wizard-voice-service
