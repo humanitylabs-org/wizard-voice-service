@@ -29,11 +29,10 @@ The standalone instructions below retain the existing explicit-provider setup.
   `voxtral-small-24b`, with **no automatic provider fallback**. The pre-existing
   explicitly selected OpenAI-compatible adapter remains for compatibility;
   this MVP does not select it or silently downgrade attestation.
-  Behind the off-by-default app switch `tinfoil-slice-retry`
-  (wizard-voice-service#17), a slice that still fails upstream on Tinfoil
+  A slice that still fails upstream on Tinfoil
   (HTTP 5xx/429, unreachable) is read once more on the other approved Tinfoil
   model, `whisper-large-v3-turbo`, on the same attested route, before the note
-  fails. The answer then carries `retried_slices` and `retry_model`.
+  fails (wizard-voice-service#17). The answer then carries `retried_slices` and `retry_model`.
 - Existing `/inference` and `/v1/audio/transcriptions` multipart clients;
   optional `mode=dictation|meeting|verbatim` (default dictation).
 - SQLite-backed durable jobs, idempotent admission and polling after restart.

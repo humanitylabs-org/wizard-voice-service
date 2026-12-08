@@ -175,7 +175,7 @@ class TranscriptionResult:
     partial: bool = False
     dropped_seconds: float = 0.0
     # Slices that failed upstream on the main model and were read once on
-    # TINFOIL_RETRY_MODEL instead (switch tinfoil-slice-retry, wizard-voice-service#17).
+    # TINFOIL_RETRY_MODEL instead (wizard-voice-service#17).
     retried_slices: tuple[str, ...] = ()
     retry_model: str = ""
 
@@ -830,11 +830,10 @@ def _transcribe_chunk(audio: Path, config: ProviderConfig, api_key: str, prompt:
     return text
 
 
-# wizard-voice-service#17, behind the off-by-default switch tinfoil-slice-retry:
-# a slice that still fails upstream on Tinfoil (after the proxy's own hedge) is
-# read once more on the other approved Tinfoil model, on the same attested
-# loopback route, before the whole note fails. Never another provider.
-SLICE_RETRY_SWITCH = "tinfoil-slice-retry"
+# wizard-voice-service#17: a slice that still fails upstream on Tinfoil (after
+# the proxy's own hedge) is read once more on the other approved Tinfoil
+# model, on the same attested loopback route, before the whole note fails.
+# Never another provider. Always on, no switch.
 TINFOIL_RETRY_MODEL = "whisper-large-v3-turbo"
 _UPSTREAM_FAILURE = re.compile(
     r"returned HTTP (?:5\d\d|429)\b|route unavailable|returned invalid transcription response")
@@ -843,12 +842,6 @@ _UPSTREAM_FAILURE = re.compile(
 def _slice_retry_config(config: ProviderConfig) -> ProviderConfig | None:
     """The retry route for this config, or None when the retry does not apply."""
     if config.name != "tinfoil" or config.model != "voxtral-small-24b" or not config.attested:
-        return None
-    try:
-        from wizard_switches import switch_on
-        if not switch_on(SLICE_RETRY_SWITCH):
-            return None
-    except Exception:  # noqa: BLE001 - an unreadable switch file means off
         return None
     return replace(config, model=TINFOIL_RETRY_MODEL)
 

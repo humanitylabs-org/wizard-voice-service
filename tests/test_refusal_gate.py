@@ -74,7 +74,9 @@ def test_malformed_provider_response_is_failure_never_no_speech(monkeypatch, pay
     response = TestClient(server.app).post("/v1/audio/transcriptions",
         files={"file": ("synthetic.wav", synthetic_wav(), "audio/wav")})
     assert response.status_code == 502
-    assert response.json() == {"detail": "tinfoil returned invalid transcription response"}
+    assert response.json() == {"detail": "tinfoil returned invalid transcription response; "
+                                           "retry on whisper-large-v3-turbo failed: "
+                                           "tinfoil returned invalid transcription response"}
 
 
 def test_explicit_empty_provider_text_preserves_no_speech_contract(monkeypatch):

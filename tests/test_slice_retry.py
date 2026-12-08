@@ -1,20 +1,17 @@
 """wizard-voice-service#17: retry a failed slice of a long voice note once on
-whisper-large-v3-turbo before failing the note (switch tinfoil-slice-retry).
+whisper-large-v3-turbo before failing the note. Always on, no switch.
 
 Real ffmpeg slicing, the real gate code and the real HTTP route. Only the
 provider call is replaced: it answers one word per half second of the exact
 audio it was sent (so seams reconcile like a real reading) and can be told to
 fail a slice upstream, like Tinfoil's two 502s in wizard-voice-service#16.
 """
-import json
-
 import pytest
 from fastapi.testclient import TestClient
 
 import providers
 import server
 import speech_gate as gate
-import wizard_switches
 from config import ProviderConfig
 from tests.test_long_note_slices import CONFIG, _collapsed_detector, _fixture
 
@@ -26,7 +23,6 @@ def note(monkeypatch, tmp_path):
     monkeypatch.setattr(providers, "CHUNK_CONCURRENCY", 1)
     monkeypatch.setattr(providers, "load_api_key", lambda _: "k")
     monkeypatch.setattr(gate, "speech_probabilities", _collapsed_detector)
-    monkeypatch.setitem(wizard_switches._dir, "path", str(tmp_path / "switches"))
     state = {"config": CONFIG, "spans": {}, "calls": [], "fail": {}}
     monkeypatch.setattr(providers, "load_provider_config", lambda: state["config"])
     real = providers.normalize_audio_chunks
@@ -54,10 +50,6 @@ def note(monkeypatch, tmp_path):
     return state
 
 
-def _switch(on: bool):
-    wizard_switches._set("tinfoil-slice-retry", on)
-
-
 def _post(note):
     audio = note["audio"]
     return TestClient(server.app).post(
@@ -74,22 +66,7 @@ def _full(note, body):
     return words[0] == "w0" and words[-1] == f"w{int(end * 2) - 1}" and len(words) == int(end * 2)
 
 
-def test_switch_is_declared_off_and_linked_to_the_issue():
-    entry = next(x for x in wizard_switches.SWITCHES if x["id"] == "tinfoil-slice-retry")
-    assert entry["default"] is False
-    assert entry["issues"] == ["humanitylabs-org/wizard-voice-service#17"]
-
-
-def test_switch_off_a_failed_slice_still_fails_the_note_unchanged(note):
-    note["fail"][(SLICE, "voxtral-small-24b")] = BAD_GATEWAY
-    response = _post(note)
-    assert response.status_code == 502
-    assert response.json()["detail"].startswith("tinfoil chunk 2/3 failed: tinfoil returned HTTP 502")
-    assert all(model == "voxtral-small-24b" for _, model in note["calls"])
-
-
-def test_switch_on_failed_slice_is_read_once_on_whisper_and_the_note_comes_back_whole(note, capfd):
-    _switch(True)
+def test_failed_slice_is_read_once_on_whisper_and_the_note_comes_back_whole(note, capfd):
     note["fail"][(SLICE, "voxtral-small-24b")] = BAD_GATEWAY
     response = _post(note)
     assert response.status_code == 200, response.text
@@ -102,8 +79,7 @@ def test_switch_on_failed_slice_is_read_once_on_whisper_and_the_note_comes_back_
     assert "wizard-stt slice-retry slice=2/3 model=whisper-large-v3-turbo" in capfd.readouterr().err
 
 
-def test_switch_on_whisper_also_failing_fails_the_note_naming_both(note):
-    _switch(True)
+def test_whisper_also_failing_fails_the_note_naming_both(note):
     note["fail"][(SLICE, "voxtral-small-24b")] = BAD_GATEWAY
     note["fail"][(SLICE, "whisper-large-v3-turbo")] = "tinfoil returned HTTP 503"
     response = _post(note)
@@ -114,23 +90,20 @@ def test_switch_on_whisper_also_failing_fails_the_note_naming_both(note):
 
 
 @pytest.mark.parametrize("error", ["tinfoil route unavailable (RemoteDisconnected)", "tinfoil returned HTTP 429"])
-def test_switch_on_unreachable_or_busy_upstream_is_retried(note, error):
-    _switch(True)
+def test_unreachable_or_busy_upstream_is_retried(note, error):
     note["fail"][(SLICE, "voxtral-small-24b")] = error
     assert _post(note).status_code == 200
 
 
 @pytest.mark.parametrize("error", ["tinfoil returned assistant_refusal", "tinfoil returned HTTP 400: bad audio",
                                    "transcript_seam_unresolved: retry with original audio"])
-def test_switch_on_answers_that_are_not_upstream_failures_are_not_retried(note, error):
-    _switch(True)
+def test_answers_that_are_not_upstream_failures_are_not_retried(note, error):
     note["fail"][(SLICE, "voxtral-small-24b")] = error
     assert _post(note).status_code == 502
     assert all(model == "voxtral-small-24b" for _, model in note["calls"])
 
 
-def test_switch_on_other_providers_never_retry(note):
-    _switch(True)
+def test_other_providers_never_retry(note):
     note["config"] = ProviderConfig(
         name="openai-compatible", model="Systran/faster-whisper-small",
         endpoint="http://transcriber:8000/v1/audio/transcriptions", api_key_env="", attested=False,
@@ -140,8 +113,7 @@ def test_switch_on_other_providers_never_retry(note):
     assert {m for _, m in note["calls"]} == {"Systran/faster-whisper-small"}
 
 
-def test_switch_on_a_short_note_sent_whole_is_retried_too(note, tmp_path):
-    _switch(True)
+def test_a_short_note_sent_whole_is_retried_too(note, tmp_path):
     note["audio"] = _fixture(tmp_path / "short.webm", 20)
     note["fail"][("voice-whole.mp3", "voxtral-small-24b")] = BAD_GATEWAY
     response = _post(note)
@@ -149,17 +121,7 @@ def test_switch_on_a_short_note_sent_whole_is_retried_too(note, tmp_path):
     assert response.json()["retried_slices"] == ["1/1"]
 
 
-def test_switch_on_without_failures_nothing_changes(note):
-    _switch(True)
+def test_without_failures_nothing_changes(note):
     body = _post(note).json()
     assert _full(note, body) and "retried_slices" not in body and "retry_model" not in body
     assert all(model == "voxtral-small-24b" for _, model in note["calls"])
-
-
-def test_switch_file_state_is_read_per_request(note):
-    _switch(True)
-    _switch(False)
-    data = json.loads((wizard_switches._file()).read_text())
-    assert data == {"tinfoil-slice-retry": False}
-    note["fail"][(SLICE, "voxtral-small-24b")] = BAD_GATEWAY
-    assert _post(note).status_code == 502
