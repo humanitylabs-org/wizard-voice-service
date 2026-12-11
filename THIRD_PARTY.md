@@ -18,11 +18,13 @@ licensed (see LICENSE); upstream components keep the licenses listed below.
 | ONNX Runtime | local VAD runtime | MIT, https://github.com/microsoft/onnxruntime |
 | onnx-asr | optional CPU-only Parakeet sidecar | upstream distribution notices, https://github.com/istupakov/onnx-asr |
 | Silero VAD | bundled ONNX speech detection | MIT, https://github.com/snakers4/silero-vad |
+| YAMNet | bundled TFLite music-only window gate (`assets/yamnet.tflite`, MediaPipe float32 export, same file as wizard-recorder) | Apache-2.0, https://github.com/tensorflow/models/tree/master/research/audioset/yamnet |
+| LiteRT (ai-edge-litert) | YAMNet runtime | Apache-2.0, https://github.com/google-ai-edge/LiteRT |
 | FFmpeg / ffprobe | system audio tools, not bundled | LGPL/GPL depending on installed build, https://ffmpeg.org/legal.html |
 | pytest / httpx | test-only | MIT / BSD-3-Clause, upstream project distributions |
 | setuptools | wheel build | MIT, upstream distribution |
 
-The vendored Silero model is pinned by SHA-256 in `speech_gate.py`; its original
+The vendored Silero model is pinned by SHA-256 in `speech_gate.py` and YAMNet in `music_gate.py`; its original
 license is included verbatim. Installed transitive dependencies retain their
 own distribution metadata/license files. Review the resolved dependency list
 and notices for each release; a Python lock is not a license audit. The Tinfoil

@@ -182,3 +182,10 @@ def test_no_time_left_is_a_partial_200_not_a_retryable_502(monkeypatch, take):
     body = response.json()
     assert body["partial"] is True and body["dropped_seconds"] > 0
     assert "w0" in body["text"].split()
+
+
+@pytest.fixture(autouse=True)
+def _fixtures_stand_in_for_speech(monkeypatch):
+    # The synthetic audio here stands in for speech, but Silero hears none in
+    # it, so the #40 word budget would drop every stand-in reading.
+    monkeypatch.setattr(providers, 'detect_speech_seconds', lambda path: 60.0)
