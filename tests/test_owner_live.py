@@ -213,3 +213,10 @@ def test_tinfoil_still_rejects_other_models(tmp_path):
     path.write_text(yaml.safe_dump({"stt": {"provider": "tinfoil", "providers": {"tinfoil": {"model": "gpt-4o"}}}}))
     with pytest.raises(config.ProviderConfigurationError, match="voxtral-small-24b or whisper-large-v3-turbo"):
         config.load_provider_config(path)
+
+
+@pytest.fixture(autouse=True)
+def _fixtures_stand_in_for_speech(monkeypatch):
+    # The synthetic audio here stands in for speech, but Silero hears none in
+    # it, so the #40 word budget would drop every stand-in reading.
+    monkeypatch.setattr(providers, 'detect_speech_seconds', lambda path: 60.0)

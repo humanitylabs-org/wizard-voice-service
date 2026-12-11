@@ -22,7 +22,7 @@ from dotenv import dotenv_values
 from config import TINFOIL_MODELS, ProviderConfig, ProviderConfigurationError, is_local_transcriber, load_provider_config
 from postprocess import apply_transcription_postprocess
 from stt_refusal import _APOLOGY_ONLY, _CLOSER_PATTERN, _PATTERN, _SORRY, REFUSAL_CODE, is_assistant_refusal
-from speech_gate import SpeechGateError, SpeechReading, detect_no_speech
+from speech_gate import SpeechGateError, SpeechReading, detect_no_speech, detect_speech_seconds, max_words
 import voice_timing
 
 
@@ -858,6 +858,26 @@ def _gate(chunk: Path) -> SpeechReading:
         raise ProviderError(str(exc)) from exc
 
 
+def _invented(chunk: Path, text: str | None, label: str) -> bool:
+    """True when `text` holds far more words than `chunk` has speech
+    (wizard-voice-service#40): quiet room tone or music the gate let through,
+    which the model filled with a paragraph it made up. Only a reading longer
+    than a few words is checked, so short readings cost no extra detector pass.
+    Logs numbers only, never the text."""
+    words = len(text.split()) if text else 0
+    if words <= max_words(0):
+        return False
+    try:
+        seconds = detect_speech_seconds(chunk)
+    except SpeechGateError as exc:
+        raise ProviderError(str(exc)) from exc
+    if words <= max_words(seconds):
+        return False
+    print(f"wizard-stt invented-text-dropped slice={label} words={words} speech_s={seconds:.2f}",
+          file=sys.stderr, flush=True)
+    return True
+
+
 def _uncovered_seconds(chunks: Sequence[Path], dropped: Sequence[int]) -> float:
     """Seconds of the dropped slices that no transcribed slice covers."""
     if not dropped:
@@ -1045,15 +1065,20 @@ def transcribe(source: Path, config: ProviderConfig, *, api_key: str, prompt: st
         def _chunk_text(index: int, chunk: Path) -> str | None:
             voice_timing.CHUNK.set(index)
             reading = readings[index - 1]
+            label = f"{index}/{len(chunks)}"
             try:
                 if len(chunks) == 1:
-                    return _read_slice(index, chunk)
+                    text = _read_slice(index, chunk)
+                    return None if _invented(chunk, text, label) else text
                 marks: list[float] = []
                 text = _slice_text(
                     reading, chunk, config, dropped=marks,
                     transcribe_part=lambda: _read_slice(index, chunk),
                     last=index == len(chunks),
                 )
+                if _invented(chunk, text, label):
+                    # Reported like a quiet slice left out: the note is partial.
+                    text, marks = None, [1.0]
                 if marks:
                     left_out.append(index - 1)
                 return text

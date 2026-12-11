@@ -259,19 +259,58 @@ def read_pcm(pcm: bytes) -> SpeechReading:
         return SpeechReading(False, rms=rms, voiced=voiced)
     return SpeechReading(True, rms=rms, voiced=voiced)
 
+# wizard-voice-service#40: quiet room tone and music the gate let through
+# (Silero never above 0.13 on them) came back from Voxtral as a 46-52 word
+# Wikipedia paragraph or lyric-like lines per second of speech it heard, where
+# real speech runs 2.7-3.2 words per second. A reading with far more words
+# than speech is invented: more than MAX_WORDS_PER_SPEECH_SECOND per second of
+# frames Silero is sure of (unboosted, fresh state per window), with at least
+# MIN_WORDS_SECONDS allowed so a lone word or a short phrase always stays.
+SPEECH_SURE = 0.5
+MAX_WORDS_PER_SPEECH_SECOND = 6
+MIN_WORDS_SECONDS = 2.0
+
+def speech_seconds(audio) -> float:
+    """Seconds of frames Silero reads at SPEECH_SURE or more on unboosted
+    audio, each WINDOW_SAMPLES window read with fresh state (#16)."""
+    frames = 0
+    for start in range(0, len(audio), WINDOW_SAMPLES):
+        frames += sum(p >= SPEECH_SURE for p in speech_probabilities(audio[start:start + WINDOW_SAMPLES]))
+    return frames * FRAME / 16000
+
+def max_words(seconds: float) -> int:
+    """Most words a reading of audio with `seconds` of speech can hold."""
+    return int(MAX_WORDS_PER_SPEECH_SECOND * max(seconds, MIN_WORDS_SECONDS))
+
+def _decode(source: Path) -> bytes:
+    with tempfile.TemporaryDirectory(prefix='wizard-vad-') as directory:
+        output = Path(directory) / 'audio.pcm'
+        result = subprocess.run([
+            'ffmpeg', '-nostdin', '-v', 'error', '-xerror', '-y', '-i', str(source),
+            '-map', '0:a:0', '-ac', '1', '-ar', '16000', '-f', 's16le', str(output),
+        ], capture_output=True, timeout=300, check=False)
+        if result.returncode != 0 or not output.is_file() or output.stat().st_size == 0:
+            raise SpeechGateError('audio speech detection failed')
+        return output.read_bytes()
+
+def detect_speech_seconds(source: Path) -> float:
+    """speech_seconds() of an audio file."""
+    import numpy as np
+    try:
+        pcm = _decode(source)
+        if len(pcm) % 2:
+            raise SpeechGateError('invalid decoded audio')
+        return speech_seconds(np.frombuffer(pcm, dtype='<i2').astype(np.float32) / 32768.0)
+    except SpeechGateError:
+        raise
+    except Exception as exc:
+        raise SpeechGateError('audio speech detector unavailable') from exc
+
 def detect_no_speech(source: Path) -> SpeechReading:
     """Truthy when the file holds no speech; also says whether it is digital
     silence and how loud it is, so a sliced note can keep loud audio."""
     try:
-        with tempfile.TemporaryDirectory(prefix='wizard-vad-') as directory:
-            output = Path(directory) / 'audio.pcm'
-            result = subprocess.run([
-                'ffmpeg', '-nostdin', '-v', 'error', '-xerror', '-y', '-i', str(source),
-                '-map', '0:a:0', '-ac', '1', '-ar', '16000', '-f', 's16le', str(output),
-            ], capture_output=True, timeout=300, check=False)
-            if result.returncode != 0 or not output.is_file() or output.stat().st_size == 0:
-                raise SpeechGateError('audio speech detection failed')
-            return read_pcm(output.read_bytes())
+        return read_pcm(_decode(source))
     except SpeechGateError:
         raise
     except Exception as exc:
