@@ -147,3 +147,43 @@ def test_an_invented_slice_of_a_long_note_is_left_out_and_marked_partial(monkeyp
                         lambda audio, *a, **k: real if audio.name == 'one.mp3' else INVENTED)
     result = providers.transcribe(tmp_path / 'note.m4a', providers.load_provider_config(), api_key='test')
     assert result.text == real and result.partial is True and result.dropped_seconds == 30.0
+
+
+# Music-only windows are skipped before the provider call (YAMNet, LiteRT).
+def _litert():
+    pytest.importorskip('ai_edge_litert')
+
+
+@pytest.mark.parametrize('sung', [False, True])
+def test_music_only_window_is_music(sung):
+    _litert()
+    import music_gate
+    audio = (_room(20, -55) + _music(20, 2, sung=sung) * 10 ** (-28 / 20)).astype(np.float32)
+    assert music_gate.music_only(audio) is True
+
+
+@pytest.mark.parametrize('below', [10, 15])
+def test_speech_over_music_is_not_music_only(below):
+    _litert()
+    import music_gate
+    speech = np.tile(_speech('sentence'), 3)
+    audio = _with_speech(_room(20, -55) + _music(20, 3, sung=True) * 10 ** ((-27 - below) / 20), speech, -27)
+    assert music_gate.music_only(audio.astype(np.float32)) is False
+    assert music_gate.music_only(_speech('word').astype(np.float32)) is False
+
+
+def test_sung_music_window_never_reaches_the_provider(monkeypatch, tmp_path):
+    _litert()
+    configure(monkeypatch)
+    call = Mock(return_value='oh baby hold me close tonight')
+    monkeypatch.setattr(providers, '_transcribe_chunk', call)
+    audio = _m4a(tmp_path, _pcm(_room(20, -55) + _music(20, 2, sung=True) * 10 ** (-28 / 20)))
+    response = _post(audio)
+    assert response.status_code == 422 and response.json() == {'detail': 'No speech detected'}
+    call.assert_not_called()
+
+
+def test_music_gate_never_drops_audio_when_the_classifier_is_missing(monkeypatch):
+    import music_gate
+    monkeypatch.setattr(music_gate, 'frame_scores', Mock(side_effect=ImportError('no runtime')))
+    assert music_gate.music_only(np.ones(32000, dtype=np.float32)) is False

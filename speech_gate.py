@@ -4,7 +4,7 @@ Silero's ONNX weights are vendored with their MIT licence and pinned by digest.
 Anything uncertain is sent to the configured ASR. This is not a word detector.
 """
 from __future__ import annotations
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 import hashlib
 from pathlib import Path
@@ -217,6 +217,8 @@ class SpeechReading:
     # Some frames stand out above the room the way speech does (#22). A loud
     # slice the detector reads as silent reaches the provider only when voiced.
     voiced: bool = True
+    # Music with no speech above it (#40): the model would fill it with lyrics.
+    music: bool = False
 
     def __bool__(self) -> bool:  # truthy exactly when the gate reads no speech
         return self.no_speech
@@ -310,7 +312,16 @@ def detect_no_speech(source: Path) -> SpeechReading:
     """Truthy when the file holds no speech; also says whether it is digital
     silence and how loud it is, so a sliced note can keep loud audio."""
     try:
-        return read_pcm(_decode(source))
+        pcm = _decode(source)
+        reading = read_pcm(pcm)
+        if reading.no_speech or len(pcm) < MIN_SAMPLES * 2:
+            return reading
+        import numpy as np
+        import music_gate
+        if music_gate.music_only(np.frombuffer(pcm, dtype='<i2').astype(np.float32) / 32768.0):
+            print('wizard-stt music-only window skipped', file=sys.stderr, flush=True)
+            return replace(reading, no_speech=True, voiced=False, music=True)
+        return reading
     except SpeechGateError:
         raise
     except Exception as exc:
