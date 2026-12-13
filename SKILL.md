@@ -10,7 +10,7 @@ metadata:
 # Voice
 
 - Call `voice_status` first after installation or a failure. Health validates configuration, not engine readiness or cryptographic attestation.
-- Call `transcribe(path, mode?, language?)` via this app's MCP. Paths are relative to Files, max 32 MiB. No URLs, arbitrary host paths or credentials.
+- Call `transcribe(path, mode?, language?)` via this app's MCP. Paths are relative to Files, max 96 MiB. No URLs, arbitrary host paths or credentials.
 - `dictation` (default): corrections and explicitly enabled personal styles.
 - `meeting`: corrections but no personal styles; **not** speaker diarization.
 - `verbatim`: bypass deterministic corrections/styles; still subject to model limitations.
