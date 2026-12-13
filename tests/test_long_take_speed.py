@@ -134,3 +134,35 @@ def test_deadline_starts_after_normalization(monkeypatch, tmp_path):
     with pytest.raises(providers.ProviderError):
         providers.transcribe(tmp_path / "in.m4a", config, api_key="k")
     assert deadlines == [1000.0 + 250.0 + 300.0]
+
+
+def _segment_stubs(monkeypatch, render):
+    monkeypatch.setattr(providers, "_audio_duration", lambda path: 300.0)
+    monkeypatch.setattr(providers, "_quiet_levels", lambda path: None)
+    monkeypatch.setattr(providers, "_pause_centres", lambda path: [])
+    monkeypatch.setattr(providers, "_quiet_point", lambda levels, target, radius: target)
+    monkeypatch.setattr(providers, "_render_span", render)
+    monkeypatch.setattr(providers, "CUT_WORKERS", 4)
+
+
+def test_parallel_cuts_keep_slice_order(monkeypatch, tmp_path):
+    rendered = {}
+
+    def render(audio, start, end, out):
+        rendered[out.name] = (start, end)
+
+    _segment_stubs(monkeypatch, render)
+    parts = providers._segment_audio(tmp_path / "voice-whole.mp3", target_seconds=30)
+    assert [p.name for p in parts] == [f"voice-whole-split{i}.mp3" for i in range(len(parts))]
+    assert [rendered[p.name] for p in parts] == parts.spans
+    assert len(parts) > 5 and parts.spans[0][0] == 0.0 and parts.spans[-1][1] == 300.0
+
+
+def test_parallel_cut_failure_fails_the_request(monkeypatch, tmp_path):
+    def render(audio, start, end, out):
+        if start > 100:
+            raise providers.ProviderError("context segment could not be prepared")
+
+    _segment_stubs(monkeypatch, render)
+    with pytest.raises(providers.ProviderError, match="could not be prepared"):
+        providers._segment_audio(tmp_path / "voice-whole.mp3", target_seconds=30)

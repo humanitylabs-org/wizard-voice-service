@@ -396,16 +396,30 @@ def _render_span(audio: Path, start: float, end: float, out: Path) -> None:
         raise ProviderError("context segment could not be prepared")
 
 
+# Parallel ffmpeg processes while preparing slices (wizard-agent-service#935):
+# the scans and the cuts are independent, and a box has at least 2 CPUs.
+CUT_WORKERS = max(1, min(4, os.cpu_count() or 1))
+
+
 def _segment_audio(audio: Path, *, target_seconds: float) -> list[Path]:
     duration = _audio_duration(audio)
-    levels = _quiet_levels(audio)
-    spans = _segment_spans(duration, _pause_centres(audio), target_seconds,
+    workers = max(2, CUT_WORKERS)
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="wizard-stt-cut") as pool:
+        levels_job = pool.submit(copy_context().run, _quiet_levels, audio)
+        pauses_job = pool.submit(copy_context().run, _pause_centres, audio)
+        levels = levels_job.result()
+        pauses = pauses_job.result()
+    spans = _segment_spans(duration, pauses, target_seconds,
                            quiet=lambda target, radius: _quiet_point(levels, target, radius))
-    parts = []
-    for index, (start, end) in enumerate(spans):
-        out = audio.with_name(f"{audio.stem}-split{index}.mp3")
-        _render_span(audio, start, end, out)
-        parts.append(out)
+    parts = [audio.with_name(f"{audio.stem}-split{index}.mp3") for index in range(len(spans))]
+    if CUT_WORKERS == 1 or len(spans) < 2:
+        for (start, end), out in zip(spans, parts):
+            _render_span(audio, start, end, out)
+    else:
+        with ThreadPoolExecutor(max_workers=CUT_WORKERS, thread_name_prefix="wizard-stt-cut") as pool:
+            for job in [pool.submit(copy_context().run, _render_span, audio, start, end, out)
+                        for (start, end), out in zip(spans, parts)]:
+                job.result()
     return ContextSegments(parts, audio, spans, levels)
 
 
