@@ -166,3 +166,28 @@ def test_parallel_cut_failure_fails_the_request(monkeypatch, tmp_path):
     _segment_stubs(monkeypatch, render)
     with pytest.raises(providers.ProviderError, match="could not be prepared"):
         providers._segment_audio(tmp_path / "voice-whole.mp3", target_seconds=30)
+
+
+def test_cut_slots_are_shared_across_requests(monkeypatch, tmp_path):
+    import threading as _t
+    import time as _time
+    lock = _t.Lock()
+    state = {"now": 0, "peak": 0}
+
+    def render(audio, start, end, out):
+        with lock:
+            state["now"] += 1
+            state["peak"] = max(state["peak"], state["now"])
+        _time.sleep(0.01)
+        with lock:
+            state["now"] -= 1
+
+    _segment_stubs(monkeypatch, render)
+    monkeypatch.setattr(providers, "_CUT_SLOTS", _t.BoundedSemaphore(2))
+    takes = [_t.Thread(target=providers._segment_audio, args=(tmp_path / f"take{i}.mp3",),
+                       kwargs={"target_seconds": 30}) for i in range(3)]
+    for take in takes:
+        take.start()
+    for take in takes:
+        take.join()
+    assert state["peak"] == 2

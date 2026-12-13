@@ -180,7 +180,8 @@ otherwise it uses `$XDG_DATA_HOME/wizard-voice` (default `~/.local/share`).
 `WIZARD_VOICE_DATA_DIR` always wins. Database schema is unchanged.
 
 Other operational options remain `WIZARD_STT_MAX_AUDIO_BYTES` (96 MiB default, about an hour of phone audio),
-`WIZARD_STT_PROVIDER_CHUNK_SECONDS`, `WIZARD_STT_CHUNK_CONCURRENCY`,
+`WIZARD_STT_PROVIDER_CHUNK_SECONDS`, `WIZARD_STT_CHUNK_CONCURRENCY`, `WIZARD_STT_CUT_WORKERS`
+(ffmpeg slice cuts at once across all requests, default min(4, CPUs)),
 `WIZARD_STT_SEGMENT_TIMEOUT_SECONDS`, `WIZARD_VOICE_ALLOWED_HOSTS`, and
 `WIZARD_VOICE_ADMIN_TOKEN`. Each upload logs one content-free
 `wizard_voice_timing {json}` line to stderr (audio seconds, normalise ms,

@@ -398,7 +398,15 @@ def _render_span(audio: Path, start: float, end: float, out: Path) -> None:
 
 # Parallel ffmpeg processes while preparing slices (wizard-agent-service#935):
 # the scans and the cuts are independent, and a box has at least 2 CPUs.
-CUT_WORKERS = max(1, min(4, os.cpu_count() or 1))
+# WIZARD_STT_CUT_WORKERS caps them; one process-wide limit keeps several long
+# takes arriving at once from multiplying the ffmpeg processes on a small box.
+CUT_WORKERS = max(1, min(8, int(os.environ.get("WIZARD_STT_CUT_WORKERS", "") or min(4, os.cpu_count() or 1))))
+_CUT_SLOTS = threading.BoundedSemaphore(CUT_WORKERS)
+
+
+def _render_span_slot(audio: Path, start: float, end: float, out: Path) -> None:
+    with _CUT_SLOTS:
+        _render_span(audio, start, end, out)
 
 
 def _segment_audio(audio: Path, *, target_seconds: float) -> list[Path]:
@@ -417,7 +425,7 @@ def _segment_audio(audio: Path, *, target_seconds: float) -> list[Path]:
             _render_span(audio, start, end, out)
     else:
         with ThreadPoolExecutor(max_workers=CUT_WORKERS, thread_name_prefix="wizard-stt-cut") as pool:
-            for job in [pool.submit(copy_context().run, _render_span, audio, start, end, out)
+            for job in [pool.submit(copy_context().run, _render_span_slot, audio, start, end, out)
                         for (start, end), out in zip(spans, parts)]:
                 job.result()
     return ContextSegments(parts, audio, spans, levels)
