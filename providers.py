@@ -373,10 +373,22 @@ class ContextSegments(list[Path]):
         self.levels = levels
 
 
+SEEK_PREROLL_SECONDS = 5.0
+
+
 def _render_span(audio: Path, start: float, end: float, out: Path) -> None:
+    # Hybrid seek (wizard-agent-service#935): a fast input seek to a little
+    # before the slice, then an exact output seek over the last few seconds.
+    # Output seek alone decoded from the file start for every slice, so a long
+    # take cost quadratic time (18 min, 37 slices: ~2 min). The decoder warms up
+    # inside the pre-roll, so the slice decodes to the same samples as before.
+    # Within the pre-roll of the file start there is nothing to skip, and even
+    # `-ss 0` on the input changes the decoder's first ~0.8 s, so seek output only.
+    pre = min(max(0.0, start), SEEK_PREROLL_SECONDS)
+    skip = ["-ss", f"{start - pre:.6f}"] if start - pre > 0 else []
     completed = subprocess.run(
-        ["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-y", "-i", str(audio),
-         "-ss", f"{start:.6f}", "-t", f"{end - start:.6f}",
+        ["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-y", *skip, "-i", str(audio),
+         "-ss", f"{pre:.6f}", "-t", f"{end - start:.6f}",
          "-c:a", "libmp3lame", "-b:a", "64k", str(out)],
         capture_output=True, text=True, timeout=60, check=False,
     )
@@ -384,16 +396,38 @@ def _render_span(audio: Path, start: float, end: float, out: Path) -> None:
         raise ProviderError("context segment could not be prepared")
 
 
+# Parallel ffmpeg processes while preparing slices (wizard-agent-service#935):
+# the scans and the cuts are independent, and a box has at least 2 CPUs.
+# WIZARD_STT_CUT_WORKERS caps them; one process-wide limit keeps several long
+# takes arriving at once from multiplying the ffmpeg processes on a small box.
+CUT_WORKERS = max(1, min(8, int(os.environ.get("WIZARD_STT_CUT_WORKERS", "") or min(4, os.cpu_count() or 1))))
+_CUT_SLOTS = threading.BoundedSemaphore(CUT_WORKERS)
+
+
+def _render_span_slot(audio: Path, start: float, end: float, out: Path) -> None:
+    with _CUT_SLOTS:
+        _render_span(audio, start, end, out)
+
+
 def _segment_audio(audio: Path, *, target_seconds: float) -> list[Path]:
     duration = _audio_duration(audio)
-    levels = _quiet_levels(audio)
-    spans = _segment_spans(duration, _pause_centres(audio), target_seconds,
+    workers = max(2, CUT_WORKERS)
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="wizard-stt-cut") as pool:
+        levels_job = pool.submit(copy_context().run, _quiet_levels, audio)
+        pauses_job = pool.submit(copy_context().run, _pause_centres, audio)
+        levels = levels_job.result()
+        pauses = pauses_job.result()
+    spans = _segment_spans(duration, pauses, target_seconds,
                            quiet=lambda target, radius: _quiet_point(levels, target, radius))
-    parts = []
-    for index, (start, end) in enumerate(spans):
-        out = audio.with_name(f"{audio.stem}-split{index}.mp3")
-        _render_span(audio, start, end, out)
-        parts.append(out)
+    parts = [audio.with_name(f"{audio.stem}-split{index}.mp3") for index in range(len(spans))]
+    if CUT_WORKERS == 1 or len(spans) < 2:
+        for (start, end), out in zip(spans, parts):
+            _render_span(audio, start, end, out)
+    else:
+        with ThreadPoolExecutor(max_workers=CUT_WORKERS, thread_name_prefix="wizard-stt-cut") as pool:
+            for job in [pool.submit(copy_context().run, _render_span_slot, audio, start, end, out)
+                        for (start, end), out in zip(spans, parts)]:
+                job.result()
     return ContextSegments(parts, audio, spans, levels)
 
 
@@ -993,6 +1027,24 @@ def _transcribe_segment(
     return _reconcile_segments(texts, parts, config, api_key, prompt, deadline, dropped)
 
 
+LONG_TAKE_SECONDS_PER_SECOND = 0.25  # 15 s more per minute past WHOLE_NOTE_SECONDS
+
+
+def _request_budget(config: ProviderConfig, duration: float) -> float:
+    """Seconds for one request after normalization; short notes keep config.timeout."""
+    return config.timeout + max(0.0, duration - WHOLE_NOTE_SECONDS) * LONG_TAKE_SECONDS_PER_SECOND
+
+
+def _whole_duration(chunks: list[Path]) -> float:
+    whole = getattr(chunks, "audio", None) or (chunks[0] if len(chunks) == 1 else None)
+    if whole is None:
+        return 0.0
+    try:
+        return _audio_duration(whole)
+    except ProviderError:
+        return 0.0
+
+
 def transcribe(source: Path, config: ProviderConfig, *, api_key: str, prompt: str = "") -> TranscriptionResult:
     if config.name == "tinfoil":
         if config.endpoint != "http://127.0.0.1:3301/v1/audio/transcriptions" and config.endpoint != "http://localhost:3301/v1/audio/transcriptions":
@@ -1005,7 +1057,6 @@ def transcribe(source: Path, config: ProviderConfig, *, api_key: str, prompt: st
         raise ProviderError("provider credential is unavailable")
 
     started = time.perf_counter()
-    deadline = time.monotonic() + config.timeout
     metrics = voice_timing.CURRENT.get()
     with tempfile.TemporaryDirectory(prefix="wizard-stt-") as directory:
         normalizing = time.perf_counter()
@@ -1016,6 +1067,9 @@ def transcribe(source: Path, config: ProviderConfig, *, api_key: str, prompt: st
                 metrics["normalize_ms"] = round((time.perf_counter() - normalizing) * 1000, 1)
         if metrics is not None:
             metrics["chunk_count"] = len(chunks)
+        # The deadline starts after normalization and grows with the take, so a
+        # 60-minute note gets time for its length (wizard-agent-service#935).
+        deadline = time.monotonic() + _request_budget(config, _whole_duration(chunks))
 
         dropped: list[float] = []  # seconds left out inside re-split slices
         left_out: list[int] = []  # top-level slices left out

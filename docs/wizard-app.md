@@ -107,7 +107,7 @@ no router changes or keys are part of this app slice.
 
 `/mcp` is the Transcriber-style stateless streamable-HTTP JSON-RPC front on the
 same ASGI port: initialize, ping, tools/list, tools/call, notification 202.
-Tools: `transcribe(path, mode?, language?)` (Files-relative, max 32 MiB), and
+Tools: `transcribe(path, mode?, language?)` (Files-relative, max 96 MiB), and
 `voice_status` (provider and personal/style rule counts). No arbitrary URL,
 configuration mutation, secret retrieval or UI. Optional MCP-only bearer auth:
 `WIZARD_VOICE_MCP_TOKEN`; it does not secure the REST API. Only the private

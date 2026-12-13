@@ -20,7 +20,7 @@ from jobs import DEFAULT_DATA_DIR, VoiceJobConflict, VoiceJobError, VoiceJobStor
 from providers import NoSpeechError, ProviderError, route_transcription
 import voice_timing
 
-MAX_AUDIO_BYTES = int(os.environ.get("WIZARD_STT_MAX_AUDIO_BYTES", str(32 * 1024 * 1024)))
+MAX_AUDIO_BYTES = int(os.environ.get("WIZARD_STT_MAX_AUDIO_BYTES", str(96 * 1024 * 1024)))
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
