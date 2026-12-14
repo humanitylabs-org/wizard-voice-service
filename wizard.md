@@ -25,6 +25,13 @@ health: /health
 switches:
   contract: wizard.app-switches/1
   path: /api/switches
+# Direct calls to a model provider (wizard-os spec/WIZARD_MD.md rule 18, DECISIONS #118): a fresh install transcribes
+# on the box (the Transcriber app, packaging/default-config.yaml). config.py falls back to api.openai.com only for an
+# OpenAI-compatible provider the owner sets up himself with no base_url.
+cloud_hosts:
+  api.openai.com:
+    sends: your voice recordings, only after you choose an OpenAI provider for transcription yourself
+    owner_route: true
 ---
 
 # Voice
