@@ -3,7 +3,7 @@ from __future__ import annotations
 import http.client
 import json
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar, copy_context
 import os
 import re
@@ -206,21 +206,19 @@ def postprocess_transcript(transcript: str, postprocess: object = None) -> str:
         return transcript
 
 
-def normalize_audio(
-    source: Path,
-    output: Path,
-    *,
-    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
-) -> None:
+_NORMALIZE_FILTER = "aresample=async=1:first_pts=0,asetpts=N/SR/TB"
+
+
+def _normalize(source: Path, output: Path, codec: list[str], runner) -> None:
     completed = runner(
         [
             "ffmpeg", "-nostdin", "-v", "error", "-xerror", "-y",
             "-i", str(source), "-map", "0:a:0",
             # Browser MediaRecorder WebM (Chromium on Linux/Omarchy) can carry
             # non-monotonic timestamps; rebuild a continuous clock before muxing.
-            "-af", "aresample=async=1:first_pts=0,asetpts=N/SR/TB",
+            "-af", _NORMALIZE_FILTER,
             "-ac", "1", "-ar", "16000",
-            "-c:a", "libmp3lame", "-b:a", "64k", str(output),
+            *codec, str(output),
         ],
         capture_output=True,
         text=True,
@@ -236,6 +234,51 @@ def normalize_audio(
         raise ProviderError(f"audio normalization failed: {_clean(completed.stderr)[:180]}")
 
 
+def normalize_audio(
+    source: Path,
+    output: Path,
+    *,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> None:
+    _normalize(source, output, ["-c:a", "libmp3lame", "-b:a", "64k"], runner)
+
+
+def decode_audio(
+    source: Path,
+    output: Path,
+    *,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> None:
+    """The same 16 kHz mono samples normalize_audio encodes, kept as WAV.
+
+    wizard-voice-service#51: encoding a whole long note to MP3 took 10.5 s of
+    the 15 s before its first slice reached the provider; slices are cut (and
+    encoded, in parallel) from these samples instead, so the encoder only ever
+    sees slice-sized pieces.
+    """
+    _normalize(source, output, ["-c:a", "pcm_s16le", "-map_metadata", "-1"], runner)
+
+
+# Longest note decoded to WAV (32 kB a second in the request's /tmp, which is
+# a 512 MB tmpfs on a box): longer or unknown lengths keep the MP3 path.
+PCM_MAX_SECONDS = 3600.0
+
+
+def _source_seconds(source: Path) -> float | None:
+    """The container's own length, or None when it does not say (browser WebM)."""
+    import math
+
+    try:
+        result = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "json", str(source)],
+            capture_output=True, text=True, timeout=10, check=False,
+        )
+        seconds = float(json.loads(result.stdout or "{}").get("format", {}).get("duration", "nan"))
+    except (subprocess.SubprocessError, OSError, ValueError, TypeError, AttributeError):
+        return None
+    return seconds if math.isfinite(seconds) and seconds > 0 else None
+
+
 def normalize_audio_chunks(
     source: Path,
     directory: Path,
@@ -249,19 +292,34 @@ def normalize_audio_chunks(
     whole-note attempt. All fallback seams overlap and must reconcile exactly.
     """
     whole = directory / "voice-whole.mp3"
+    whole_limit = min(WHOLE_NOTE_SECONDS, chunk_seconds) if SLICE_LENGTH_SET else WHOLE_NOTE_SECONDS
+    target = min(MAX_SEGMENT_SECONDS, max(30, chunk_seconds))
+    known = _source_seconds(source)
+    if known is not None and whole_limit < known <= PCM_MAX_SECONDS:
+        # A long note (wizard-voice-service#51): decode once, cut from samples.
+        samples = directory / "voice-whole.wav"
+        decode_audio(source, samples, runner=runner)
+        duration = _audio_duration(samples)
+        _record_seconds(duration)
+        if duration > whole_limit:
+            return _segment_audio(samples, target_seconds=target, background=_EARLY_SLICES.get(),
+                                  duration=duration)
+        # The container's length was wrong: a short note, read whole as before.
     normalize_audio(source, whole, runner=runner)
     duration = _audio_duration(whole)
+    _record_seconds(duration)
+    if duration <= whole_limit:
+        return [whole]
+    return _segment_audio(whole, target_seconds=target, background=_EARLY_SLICES.get(), duration=duration)
+
+
+def _record_seconds(duration: float) -> None:
     try:
         metrics = voice_timing.CURRENT.get()
         if metrics is not None:
             metrics["audio_seconds"] = round(duration, 3)
     except Exception:  # noqa: BLE001
         pass
-    whole_limit = min(WHOLE_NOTE_SECONDS, chunk_seconds) if SLICE_LENGTH_SET else WHOLE_NOTE_SECONDS
-    if duration <= whole_limit:
-        return [whole]
-    return _segment_audio(whole, target_seconds=min(MAX_SEGMENT_SECONDS, max(30, chunk_seconds)),
-                          background=_EARLY_SLICES.get())
 
 
 PAUSE_FILTER = "silencedetect=noise=-35dB:d=0.25"
@@ -470,7 +528,60 @@ def _render_span(audio: Path, start: float, end: float, out: Path) -> None:
 # WIZARD_STT_CUT_WORKERS caps them; one process-wide limit keeps several long
 # takes arriving at once from multiplying the ffmpeg processes on a small box.
 CUT_WORKERS = max(1, min(8, int(os.environ.get("WIZARD_STT_CUT_WORKERS", "") or min(4, os.cpu_count() or 1))))
-_CUT_SLOTS = threading.BoundedSemaphore(CUT_WORKERS)
+
+
+class _Slots:
+    """CUT_WORKERS slots for CPU work on a note (cuts and gate readings),
+    shared box-wide. ``with slots:`` is a cut; ``with slots.first():`` is a gate
+    reading, which goes before every waiting cut (wizard-voice-service#51): the
+    cuts are queued all at once, so on a plain semaphore they kept taking the
+    slots and slice 1 waited for the last cut before its reading began."""
+
+    def __init__(self, count: int):
+        self._cond = threading.Condition()
+        self._free = count
+        self._first_waiting = 0
+
+    def _take(self, first: bool) -> None:
+        with self._cond:
+            if first:
+                self._first_waiting += 1
+            try:
+                while not self._free or (not first and self._first_waiting):
+                    self._cond.wait()
+            finally:
+                if first:
+                    self._first_waiting -= 1
+            self._free -= 1
+
+    def _give(self) -> None:
+        with self._cond:
+            self._free += 1
+            self._cond.notify_all()
+
+    def __enter__(self):
+        self._take(False)
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self._give()
+
+    @contextmanager
+    def first(self):
+        self._take(True)
+        try:
+            yield self
+        finally:
+            self._give()
+
+
+_CUT_SLOTS = _Slots(CUT_WORKERS)
+
+
+def _first_slot():
+    """A gate reading's slot; a plain semaphore (tests) has no priority."""
+    first = getattr(_CUT_SLOTS, "first", None)
+    return first() if first is not None else _CUT_SLOTS
 
 
 def _render_span_slot(audio: Path, start: float, end: float, out: Path) -> None:
@@ -478,8 +589,9 @@ def _render_span_slot(audio: Path, start: float, end: float, out: Path) -> None:
         _render_span(audio, start, end, out)
 
 
-def _segment_audio(audio: Path, *, target_seconds: float, background: bool = False) -> list[Path]:
-    duration = _audio_duration(audio)
+def _segment_audio(audio: Path, *, target_seconds: float, background: bool = False,
+                   duration: float | None = None) -> list[Path]:
+    duration = _audio_duration(audio) if duration is None else duration
     levels, pauses = _scan_audio(audio)
     spans = _segment_spans(duration, pauses, target_seconds,
                            quiet=lambda target, radius: _quiet_point(levels, target, radius))
@@ -717,6 +829,16 @@ def _multipart(model: str, audio: Path, language: str, prompt: str = "") -> tupl
 def _audio_duration(audio: Path) -> float:
     import math
 
+    if audio.suffix == ".wav":
+        # A decoded note (#51) states its exact length in its header: no probe process.
+        import wave
+
+        try:
+            with wave.open(str(audio), "rb") as reader:
+                if reader.getnframes() > 0:
+                    return reader.getnframes() / reader.getframerate()
+        except (OSError, EOFError, wave.Error):
+            pass
     try:
         result = subprocess.run(
             ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "json", str(audio)],
@@ -966,17 +1088,21 @@ def _gate(chunk: Path) -> SpeechReading:
         raise ProviderError(str(exc)) from exc
 
 
-def _invented(chunk: Path, text: str | None, label: str) -> bool:
+def _invented(chunk: Path, text: str | None, label: str, speech=None) -> bool:
     """True when `text` holds far more words than `chunk` has speech
     (wizard-voice-service#40): quiet room tone or music the gate let through,
     which the model filled with a paragraph it made up. Only a reading longer
-    than a few words is checked, so short readings cost no extra detector pass.
+    than a few words is checked. `speech`, when given, is a future of the
+    chunk's detect_speech_seconds that was started with its provider call
+    (#51), so the check is ready when the reading arrives.
     Logs numbers only, never the text."""
     words = len(text.split()) if text else 0
     if words <= max_words(0):
+        if speech is not None:
+            speech.cancel()
         return False
     try:
-        seconds = detect_speech_seconds(chunk)
+        seconds = speech.result() if speech is not None else detect_speech_seconds(chunk)
     except SpeechGateError as exc:
         raise ProviderError(str(exc)) from exc
     if words <= max_words(seconds):
@@ -1164,7 +1290,7 @@ def transcribe(source: Path, config: ProviderConfig, *, api_key: str, prompt: st
 
         def _read_slot(index: int, chunk: Path) -> SpeechReading:
             _slice_ready(chunks, index - 1)
-            with _CUT_SLOTS:  # the gate is CPU work like a cut: same box-wide limit
+            with _first_slot():  # the gate is CPU work like a cut: same box-wide limit
                 return _read(index, chunk)
 
         workers = max(1, min(CHUNK_CONCURRENCY, len(chunks)))
@@ -1197,21 +1323,36 @@ def transcribe(source: Path, config: ProviderConfig, *, api_key: str, prompt: st
                 retried.append(label)
                 return text
 
+        # The invented-text check reads each slice for speech seconds while its
+        # provider call is out, not after the reply (wizard-voice-service#51:
+        # ~8 s after the last reply on a 25-slice note).
+        checks = ThreadPoolExecutor(max_workers=max(1, min(CHUNK_CONCURRENCY, len(chunks))),
+                                    thread_name_prefix="wizard-stt-check")
+        cleanup.callback(checks.shutdown, wait=False, cancel_futures=True)
+
+        def _sent(index: int, chunk: Path, speech: list) -> str | None:
+            if metrics is not None:
+                # When the first slice left for the provider (#51: the wait before it).
+                metrics.setdefault("first_send_ms", round((time.perf_counter() - started) * 1000, 1))
+            speech.append(checks.submit(copy_context().run, lambda: detect_speech_seconds(chunk)))
+            return _read_slice(index, chunk)
+
         def _chunk_text(index: int, chunk: Path) -> str | None:
             voice_timing.CHUNK.set(index)
             reading = readings[index - 1]
             label = f"{index}/{len(chunks)}"
+            speech: list = []
             try:
                 if len(chunks) == 1:
-                    text = _read_slice(index, chunk)
-                    return None if _invented(chunk, text, label) else text
+                    text = _sent(index, chunk, speech)
+                    return None if _invented(chunk, text, label, speech[0]) else text
                 marks: list[float] = []
                 text = _slice_text(
                     reading, chunk, config, dropped=marks,
-                    transcribe_part=lambda: _read_slice(index, chunk),
+                    transcribe_part=lambda: _sent(index, chunk, speech),
                     last=index == len(chunks),
                 )
-                if _invented(chunk, text, label):
+                if _invented(chunk, text, label, speech[0] if speech else None):
                     # Reported like a quiet slice left out: the note is partial.
                     text, marks = None, [1.0]
                 if marks:
