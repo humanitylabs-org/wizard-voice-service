@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import http.client
 import json
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from contextvars import copy_context
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
+from contextlib import ExitStack
+from contextvars import ContextVar, copy_context
 import os
 import re
 import subprocess
@@ -48,9 +49,11 @@ PROVIDER_CHUNK_SECONDS = max(
 SLICE_LENGTH_SET = bool(os.environ.get("WIZARD_STT_PROVIDER_CHUNK_SECONDS", "").strip())
 
 
+# Provider calls in flight per note (wizard-voice-service#48: 4 made a 19-slice
+# note wait five rounds; Tinfoil showed no rate limiting at 4).
 CHUNK_CONCURRENCY = max(
     1,
-    min(8, int(os.environ.get("WIZARD_STT_CHUNK_CONCURRENCY", "4"))),
+    min(8, int(os.environ.get("WIZARD_STT_CHUNK_CONCURRENCY", "8"))),
 )
 
 
@@ -257,21 +260,29 @@ def normalize_audio_chunks(
     whole_limit = min(WHOLE_NOTE_SECONDS, chunk_seconds) if SLICE_LENGTH_SET else WHOLE_NOTE_SECONDS
     if duration <= whole_limit:
         return [whole]
-    return _segment_audio(whole, target_seconds=min(MAX_SEGMENT_SECONDS, max(30, chunk_seconds)))
+    return _segment_audio(whole, target_seconds=min(MAX_SEGMENT_SECONDS, max(30, chunk_seconds)),
+                          background=_EARLY_SLICES.get())
+
+
+PAUSE_FILTER = "silencedetect=noise=-35dB:d=0.25"
 
 
 def _pause_centres(audio: Path) -> list[float]:
     # Energy pauses only choose cut positions; Silero remains the speech gate.
     result = subprocess.run(
         ["ffmpeg", "-nostdin", "-v", "info", "-i", str(audio),
-         "-af", "silencedetect=noise=-35dB:d=0.25", "-f", "null", "-"],
+         "-af", PAUSE_FILTER, "-f", "null", "-"],
         capture_output=True, text=True, timeout=300, check=False,
     )
     if result.returncode:
         raise ProviderError("audio pause detection failed")
+    return _parse_pauses(result.stderr)
+
+
+def _parse_pauses(log: str) -> list[float]:
     pauses = []
     start = None
-    for kind, value in re.findall(r"silence_(start|end):\s*([0-9.]+)", result.stderr):
+    for kind, value in re.findall(r"silence_(start|end):\s*([0-9.]+)", log):
         if kind == "start":
             start = float(value)
         elif start is not None:
@@ -282,6 +293,7 @@ def _pause_centres(audio: Path) -> list[float]:
 
 QUIET_FRAME_SECONDS = 0.02
 QUIET_WINDOW_SECONDS = 0.25
+QUIET_RATE = 10000
 
 
 def _quiet_levels(audio: Path):
@@ -293,27 +305,53 @@ def _quiet_levels(audio: Path):
     different words. Relative quiet (the lowest energy near the mark) is where
     a breath or a gap between words is, whatever the room level.
     """
-    import numpy as np
-
-    rate = 10000
     try:
         result = subprocess.run(
-            ["ffmpeg", "-nostdin", "-v", "error", "-i", str(audio), "-ac", "1", "-ar", str(rate),
+            ["ffmpeg", "-nostdin", "-v", "error", "-i", str(audio), "-ac", "1", "-ar", str(QUIET_RATE),
              "-f", "s16le", "-"],
             capture_output=True, timeout=300, check=False,
         )
     except (OSError, subprocess.SubprocessError):
         return None
-    if result.returncode or not result.stdout:
+    if result.returncode:
         return None
-    samples = np.frombuffer(result.stdout[: len(result.stdout) // 2 * 2], dtype="<i2").astype(np.float64)
-    frame = int(rate * QUIET_FRAME_SECONDS)
+    return _levels_from_pcm(result.stdout)
+
+
+def _levels_from_pcm(raw: bytes):
+    import numpy as np
+
+    if not raw:
+        return None
+    samples = np.frombuffer(raw[: len(raw) // 2 * 2], dtype="<i2").astype(np.float64)
+    frame = int(QUIET_RATE * QUIET_FRAME_SECONDS)
     count = len(samples) // frame
     if count < 2:
         return None
     energy = (samples[: count * frame].reshape(count, frame) ** 2).mean(axis=1)
     width = max(1, int(round(QUIET_WINDOW_SECONDS / QUIET_FRAME_SECONDS)))
     return np.convolve(energy, np.ones(width) / width, mode="same")
+
+
+def _scan_audio(audio: Path):
+    """Quiet levels and pause centres from one decode (wizard-voice-service#48).
+
+    The same filters as _quiet_levels and _pause_centres on one split of the
+    decoded audio, so the values are identical while the note is read once.
+    """
+    try:
+        result = subprocess.run(
+            ["ffmpeg", "-nostdin", "-nostats", "-v", "info", "-i", str(audio),
+             "-filter_complex", f"[0:a]asplit=2[pause][quiet];[pause]{PAUSE_FILTER}[heard]",
+             "-map", "[heard]", "-f", "null", "-",
+             "-map", "[quiet]", "-ac", "1", "-ar", str(QUIET_RATE), "-f", "s16le", "pipe:1"],
+            capture_output=True, timeout=300, check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ProviderError("audio pause detection failed") from exc
+    if result.returncode:
+        raise ProviderError("audio pause detection failed")
+    return _levels_from_pcm(result.stdout), _parse_pauses(result.stderr.decode("utf-8", "replace"))
 
 
 def _quiet_point(levels, target: float, radius: float) -> float | None:
@@ -366,11 +404,42 @@ def _segment_spans(duration: float, pauses: list[float], target_seconds: float,
 class ContextSegments(list[Path]):
     """Request-local normalized source and time spans for bounded seam rereads."""
 
-    def __init__(self, paths: list[Path], audio: Path, spans: list[tuple[float, float]], levels=None):
+    def __init__(self, paths: list[Path], audio: Path, spans: list[tuple[float, float]], levels=None,
+                 pending=None):
         super().__init__(paths)
         self.audio = audio
         self.spans = spans
         self.levels = levels
+        # Slices still being cut (wizard-voice-service#48): one future per path.
+        self.pending = list(pending or [])
+        self.done_at = 0.0
+        for job in self.pending:
+            job.add_done_callback(self._mark_done)
+
+    def _mark_done(self, job) -> None:
+        self.done_at = max(self.done_at, time.perf_counter())
+
+    def ready(self, index: int) -> None:
+        """Wait until slice ``index`` is cut; raises the cut's own error."""
+        if self.pending:
+            self.pending[index].result()
+
+    def settle(self) -> None:
+        """Stop cuts not started and wait for running ones (before cleanup)."""
+        for job in self.pending:
+            job.cancel()
+        wait(self.pending)
+
+
+def _slice_ready(chunks: Sequence[Path], index: int) -> None:
+    ready = getattr(chunks, "ready", None)
+    if ready is not None:
+        ready(index)
+
+
+# Set by transcribe(): cut slices in the background so the first slices reach
+# the speech gate and the provider while later ones are still being cut (#48).
+_EARLY_SLICES: ContextVar[bool] = ContextVar("wizard_stt_early_slices", default=False)
 
 
 SEEK_PREROLL_SECONDS = 5.0
@@ -409,17 +478,22 @@ def _render_span_slot(audio: Path, start: float, end: float, out: Path) -> None:
         _render_span(audio, start, end, out)
 
 
-def _segment_audio(audio: Path, *, target_seconds: float) -> list[Path]:
+def _segment_audio(audio: Path, *, target_seconds: float, background: bool = False) -> list[Path]:
     duration = _audio_duration(audio)
-    workers = max(2, CUT_WORKERS)
-    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="wizard-stt-cut") as pool:
-        levels_job = pool.submit(copy_context().run, _quiet_levels, audio)
-        pauses_job = pool.submit(copy_context().run, _pause_centres, audio)
-        levels = levels_job.result()
-        pauses = pauses_job.result()
+    levels, pauses = _scan_audio(audio)
     spans = _segment_spans(duration, pauses, target_seconds,
                            quiet=lambda target, radius: _quiet_point(levels, target, radius))
     parts = [audio.with_name(f"{audio.stem}-split{index}.mp3") for index in range(len(spans))]
+    if background and len(spans) > 1:
+        # Cuts run in slice order; the caller waits per slice (ready) and must
+        # settle() before the files' directory goes away.
+        pool = ThreadPoolExecutor(max_workers=CUT_WORKERS, thread_name_prefix="wizard-stt-cut")
+        try:
+            jobs = [pool.submit(copy_context().run, _render_span_slot, audio, start, end, out)
+                    for (start, end), out in zip(spans, parts)]
+        finally:
+            pool.shutdown(wait=False)
+        return ContextSegments(parts, audio, spans, levels, pending=jobs)
     if CUT_WORKERS == 1 or len(spans) < 2:
         for (start, end), out in zip(spans, parts):
             _render_span(audio, start, end, out)
@@ -1058,13 +1132,18 @@ def transcribe(source: Path, config: ProviderConfig, *, api_key: str, prompt: st
 
     started = time.perf_counter()
     metrics = voice_timing.CURRENT.get()
-    with tempfile.TemporaryDirectory(prefix="wizard-stt-") as directory:
+    with tempfile.TemporaryDirectory(prefix="wizard-stt-") as directory, ExitStack() as cleanup:
         normalizing = time.perf_counter()
+        early = _EARLY_SLICES.set(True)
         try:
             chunks = normalize_audio_chunks(source, Path(directory))
         finally:
+            _EARLY_SLICES.reset(early)
             if metrics is not None:
                 metrics["normalize_ms"] = round((time.perf_counter() - normalizing) * 1000, 1)
+        settle = getattr(chunks, "settle", None)
+        if settle is not None:
+            cleanup.callback(settle)  # no cut still writes when the directory goes
         if metrics is not None:
             metrics["chunk_count"] = len(chunks)
         # The deadline starts after normalization and grows with the take, so a
@@ -1075,6 +1154,7 @@ def transcribe(source: Path, config: ProviderConfig, *, api_key: str, prompt: st
         left_out: list[int] = []  # top-level slices left out
 
         def _read(index: int, chunk: Path) -> SpeechReading:
+            _slice_ready(chunks, index - 1)
             try:
                 return _gate(chunk)
             except ProviderError as exc:
@@ -1082,18 +1162,19 @@ def transcribe(source: Path, config: ProviderConfig, *, api_key: str, prompt: st
                     raise ProviderError(f"{config.name} chunk {index}/{len(chunks)} failed: {exc}") from exc
                 raise
 
+        def _read_slot(index: int, chunk: Path) -> SpeechReading:
+            _slice_ready(chunks, index - 1)
+            with _CUT_SLOTS:  # the gate is CPU work like a cut: same box-wide limit
+                return _read(index, chunk)
+
         workers = max(1, min(CHUNK_CONCURRENCY, len(chunks)))
+        readings: list[SpeechReading | None] = [None] * len(chunks)
         if workers == 1:
             readings = [_read(index, chunk) for index, chunk in enumerate(chunks, start=1)]
-        else:
-            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="wizard-stt-gate") as pool:
-                readings = [future.result() for future in [
-                    pool.submit(copy_context().run, _read, index, chunk)
-                    for index, chunk in enumerate(chunks, start=1)]]
-        if all(reading.no_speech for reading in readings):
-            # Nothing in the note reads as speech, in any view: no provider call,
-            # so loud noise can never come back as invented words.
-            raise NoSpeechError("No speech detected")
+            if all(reading.no_speech for reading in readings):
+                # Nothing in the note reads as speech, in any view: no provider call,
+                # so loud noise can never come back as invented words.
+                raise NoSpeechError("No speech detected")
 
         retried: list[str] = []
 
@@ -1147,22 +1228,51 @@ def transcribe(source: Path, config: ProviderConfig, *, api_key: str, prompt: st
         # seven-minute note take ~4 minutes and outlive every caller timeout.
         # Same provider/model, bounded parallelism, results kept in order, and
         # the first failing segment (by position) is reported.
+        # Each slice goes to the provider as soon as it is cut and the gate
+        # heard speech in it (wizard-voice-service#48), instead of after every
+        # slice is cut and read. A slice the gate reads as silent waits until
+        # every slice is read: when none has speech, no provider call is made.
         if workers == 1:
             ordered = [_chunk_text(index, chunk) for index, chunk in enumerate(chunks, start=1)]
         else:
-            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="wizard-stt-chunk") as pool:
-                futures = [pool.submit(copy_context().run, _chunk_text, index, chunk)
-                           for index, chunk in enumerate(chunks, start=1)]
-                ordered = []
+            gate_workers = max(1, min(CUT_WORKERS, len(chunks)))
+            with ThreadPoolExecutor(max_workers=gate_workers, thread_name_prefix="wizard-stt-gate") as gates, \
+                    ThreadPoolExecutor(max_workers=workers, thread_name_prefix="wizard-stt-chunk") as pool:
+                futures: list = [None] * len(chunks)
                 try:
+                    reading_jobs = {gates.submit(copy_context().run, _read_slot, index, chunk): index
+                                    for index, chunk in enumerate(chunks, start=1)}
+                    failures: dict[int, BaseException] = {}
+                    for job in as_completed(reading_jobs):
+                        index = reading_jobs[job]
+                        try:
+                            readings[index - 1] = job.result()
+                        except BaseException as exc:  # noqa: BLE001 - the first by position is raised
+                            failures[index] = exc
+                            continue
+                        if not failures and not readings[index - 1].no_speech:
+                            futures[index - 1] = pool.submit(
+                                copy_context().run, _chunk_text, index, chunks[index - 1])
+                    if failures:
+                        raise failures[min(failures)]
+                    if all(reading.no_speech for reading in readings):
+                        raise NoSpeechError("No speech detected")
+                    for index, chunk in enumerate(chunks, start=1):
+                        if futures[index - 1] is None:
+                            futures[index - 1] = pool.submit(copy_context().run, _chunk_text, index, chunk)
+                    ordered = []
                     for future in futures:
                         ordered.append(future.result())
                 except BaseException:
                     for future in futures:
-                        future.cancel()
+                        if future is not None:
+                            future.cancel()
                     raise
         transcripts = [text for text in ordered if text is not None]
         joined = _reconcile_segments(ordered, chunks, config, api_key, prompt, deadline, dropped)
+        if metrics is not None and getattr(chunks, "done_at", 0):
+            # Cutting now overlaps the gate and provider calls; say when it ended.
+            metrics["slices_ready_ms"] = round((chunks.done_at - normalizing) * 1000, 1)
         dropped_seconds = round(_uncovered_seconds(chunks, sorted(left_out)) + sum(dropped), 1)
 
     if not transcripts:

@@ -138,8 +138,7 @@ def test_deadline_starts_after_normalization(monkeypatch, tmp_path):
 
 def _segment_stubs(monkeypatch, render):
     monkeypatch.setattr(providers, "_audio_duration", lambda path: 300.0)
-    monkeypatch.setattr(providers, "_quiet_levels", lambda path: None)
-    monkeypatch.setattr(providers, "_pause_centres", lambda path: [])
+    monkeypatch.setattr(providers, "_scan_audio", lambda path: (None, []))
     monkeypatch.setattr(providers, "_quiet_point", lambda levels, target, radius: target)
     monkeypatch.setattr(providers, "_render_span", render)
     monkeypatch.setattr(providers, "CUT_WORKERS", 4)
